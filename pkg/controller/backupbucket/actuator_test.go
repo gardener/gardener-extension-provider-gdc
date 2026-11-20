@@ -1555,6 +1555,70 @@ func TestLegacyGDC1162Compatibility_FallbackAndDeleteMarkerSweep(t *testing.T) {
 		}
 	})
 
+	t.Run("retries the deletion instead of skipping the sweep when the GDC API answers Unauthorized", func(t *testing.T) {
+		unauthorized := apierrors.NewUnauthorized("token rejected")
+		for _, tt := range []struct {
+			name  string
+			funcs interceptor.Funcs
+		}{
+			{
+				name: "reading the bucket",
+				funcs: interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*objectv1.Bucket); ok {
+						return unauthorized
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				}},
+			},
+			{
+				name: "looking up the access keys",
+				funcs: interceptor.Funcs{List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+					return unauthorized
+				}},
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				lockedBucket := newBucket(backupBucketName, true)
+				lockedBucket.Spec.BucketPolicy = &objectv1.BucketPolicy{
+					LockingPolicy: &objectv1.LockingPolicy{DefaultObjectRetentionDays: ptr.To(int32(1))},
+				}
+				credSecret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: credentialSecretName, Namespace: testProject},
+					Data: map[string][]byte{
+						"serviceaccount.json": []byte(fmt.Sprintf(`{"Name":%q,"project":%q}`, serviceAccountName, testProject)),
+						"gdch-config":         []byte(`{"caData":"ZmFrZS1jYWRhdGE=","orgClusterURL":"https://management-kube.apiserver.gdc1.us-west16-c.s.gpcdemolabs.com"}`),
+					},
+				}
+				bb := &extensionsv1alpha1.BackupBucket{
+					ObjectMeta: metav1.ObjectMeta{Name: backupBucketName},
+					Spec: extensionsv1alpha1.BackupBucketSpec{
+						Region:    "us-west1",
+						SecretRef: corev1.SecretReference{Name: credentialSecretName, Namespace: testProject},
+					},
+				}
+				orgClient := newTestClient(lockedBucket)
+				rejecting := interceptor.NewClient(orgClient.(client.WithWatch), tt.funcs)
+				a := &actuator{
+					client:  newTestClient(bb, credSecret),
+					decoder: decoder,
+					clientFactory: &mockClientFactory{
+						mockGetOrgClientFn: func(_ *gdcclient.OrgClusterConfig, _ *auth.ServiceAccount, _ *runtime.Scheme) (client.Client, error) {
+							return rejecting, nil
+						},
+					},
+				}
+
+				err := a.Delete(context.Background(), logr.Logger{}, bb)
+				if !apierrors.IsUnauthorized(err) {
+					t.Fatalf("expected the Unauthorized error to be returned, got %v", err)
+				}
+				if err := orgClient.Get(context.Background(), client.ObjectKey{Name: backupBucketName, Namespace: testProject}, &objectv1.Bucket{}); err != nil {
+					t.Fatalf("bucket must not be deleted when the sweep could not run: %v", err)
+				}
+			})
+		}
+	})
+
 	t.Run("persists partial sweep progress when the sweep hits its time budget", func(t *testing.T) {
 		lockedBucket := newBucket(backupBucketName, true)
 		lockedBucket.Spec.BucketPolicy = &objectv1.BucketPolicy{
