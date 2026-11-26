@@ -15,13 +15,15 @@
 package auth
 
 import (
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
-
-	"net/http/httptest"
 
 	clock "k8s.io/utils/clock/testing"
 
@@ -122,5 +124,37 @@ func TestNewSTSTokenSource_WithCACert(t *testing.T) {
 	}
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs == nil {
 		t.Error("expected RootCAs to be set in TLSClientConfig")
+	}
+	if tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Errorf("expected MinVersion TLS 1.2, got %d", tr.TLSClientConfig.MinVersion)
+	}
+
+	tsNoCA := NewSTSTokenSource("aud", sa).(*stsTokenSource)
+	trNoCA := tsNoCA.httpClient.Transport.(*http.Transport)
+	if trNoCA.TLSClientConfig == nil || trNoCA.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Errorf("expected MinVersion TLS 1.2 without CA cert, got %+v", trNoCA.TLSClientConfig)
+	}
+}
+
+func TestSTSToken_TruncatesLargeErrorBody(t *testing.T) {
+	oversized := strings.Repeat("x", maxSTSErrorBodyBytes*2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprint(w, oversized)
+	}))
+	defer server.Close()
+
+	stsTS := &stsTokenSource{
+		tokenURI:       server.URL,
+		audience:       "audience",
+		jwtTokenSource: &mockJWTTokenSource{},
+	}
+	_, err := stsTS.Token()
+	var retrieveErr *oauth2.RetrieveError
+	if !errors.As(err, &retrieveErr) {
+		t.Fatalf("expected *oauth2.RetrieveError, got %v", err)
+	}
+	if len(retrieveErr.Body) != maxSTSErrorBodyBytes {
+		t.Fatalf("expected error body truncated to %d bytes, got %d", maxSTSErrorBodyBytes, len(retrieveErr.Body))
 	}
 }
