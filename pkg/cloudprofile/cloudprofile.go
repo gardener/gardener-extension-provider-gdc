@@ -26,8 +26,11 @@ import (
 
 // GetFromCluster decodes cluster's providerConfig and return cloudprofile object
 func GetFromCluster(cluster *controller.Cluster, decoder runtime.Decoder) (*gdcapis.CloudProfileConfig, error) {
-	if cluster.CloudProfile == nil {
+	if cluster == nil || cluster.CloudProfile == nil {
 		return nil, fmt.Errorf("cloud profile is not set")
+	}
+	if cluster.CloudProfile.Spec.ProviderConfig == nil || len(cluster.CloudProfile.Spec.ProviderConfig.Raw) == 0 {
+		return nil, fmt.Errorf("cloud profile providerConfig is not set")
 	}
 	cloudprofile := &gdcapis.CloudProfileConfig{}
 	if _, _, err := decoder.Decode(cluster.CloudProfile.Spec.ProviderConfig.Raw, nil, cloudprofile); err != nil {

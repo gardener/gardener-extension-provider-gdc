@@ -932,3 +932,252 @@ func indexShootCloudProfileName(rawObj client.Object) []string {
 	}
 	return []string{shoot.Spec.CloudProfile.Name}
 }
+
+func TestNamespacedCloudProfileMachineImageProjectAndRefValidation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = core.AddToScheme(scheme)
+	_ = v1beta1.AddToScheme(scheme)
+	_ = apisgdc.AddToScheme(scheme)
+
+	parentWithAllowlist := parentCloudProfile.DeepCopy()
+	parentWithAllowlist.Spec.ProviderConfig = &runtime.RawExtension{
+		Raw: encode(&apisgdc.CloudProfileConfig{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: "gdch.provider.extensions.gardener.gdc.goog/__internal",
+				Kind:       "CloudProfileConfig",
+			},
+			OrgConfig: &apisgdc.OrgConfig{
+				GlobalManagementAPI: "test-global-api",
+				Zones: []*apisgdc.ZoneEndpoints{
+					{
+						Name:              "test-region-1-zone-1",
+						ManagementAPI:     "test-management-api",
+						InfrastructureAPI: "test-infra-api",
+					},
+				},
+				RegistryURL:          "test-registry-url",
+				CAData:               "test-ca-data",
+				AllowedImageProjects: []string{"shared-images"},
+			},
+			MachineImages: []apisgdc.MachineImages{
+				{
+					Name:    "machine-img-1",
+					Project: "parent-img-project",
+					Versions: []apisgdc.MachineImageVersion{
+						{
+							Version:      "1.2.3",
+							Image:        "ubuntu-22.04-v20250809-gdch",
+							Architecture: ptr.To("amd64"),
+						},
+					},
+				},
+			},
+		}),
+	}
+
+	buildTestNCP := func(project string, version apisgdc.MachineImageVersion) *core.NamespacedCloudProfile {
+		return &core.NamespacedCloudProfile{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "my-ncp",
+				Namespace: "garden-tenant-a",
+			},
+			Spec: core.NamespacedCloudProfileSpec{
+				Parent: core.CloudProfileReference{
+					Kind: "CloudProfile",
+					Name: "test-cloud-profile",
+				},
+				ProviderConfig: &runtime.RawExtension{
+					Raw: encode(&apisgdc.CloudProfileConfig{
+						TypeMeta: metav1.TypeMeta{
+							APIVersion: "gdch.provider.extensions.gardener.gdc.goog/__internal",
+							Kind:       "CloudProfileConfig",
+						},
+						MachineImages: []apisgdc.MachineImages{
+							{
+								Name:     "custom-img",
+								Project:  project,
+								Versions: []apisgdc.MachineImageVersion{version},
+							},
+						},
+						OrgConfig: &apisgdc.OrgConfig{
+							GlobalManagementAPI: "test-global-api",
+							Zones: []*apisgdc.ZoneEndpoints{
+								{
+									Name:              "test-region-1-zone-1",
+									ManagementAPI:     "test-management-api",
+									InfrastructureAPI: "test-infra-api",
+								},
+							},
+							RegistryURL: "test-registry-url",
+							CAData:      "test-ca-data",
+						},
+					}),
+				},
+				MachineImages: []core.MachineImage{
+					{
+						Name: "custom-img",
+						Versions: []core.MachineImageVersion{
+							{ExpirableVersion: core.ExpirableVersion{Version: version.Version}},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name           string
+		ncp            *core.NamespacedCloudProfile
+		isUpdate       bool
+		wantErrContain string
+	}{
+		{
+			name: "allows vm-system project and real GDC image name",
+			ncp: buildTestNCP("vm-system", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "gardenlinux-1443.1",
+				Architecture: ptr.To("amd64"),
+			}),
+		},
+		{
+			name: "allows project referenced by parent CloudProfile machineImages",
+			ncp: buildTestNCP("parent-img-project", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "ubuntu-22.04-v20250809-gdch",
+				Architecture: ptr.To("amd64"),
+			}),
+		},
+		{
+			name: "allows project explicitly listed in parent orgConfig.allowedImageProjects",
+			ncp: buildTestNCP("shared-images", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "custom/ubuntu-22.04",
+				Architecture: ptr.To("amd64"),
+			}),
+		},
+		{
+			name: "allows valid capabilityFlavors images",
+			ncp: buildTestNCP("vm-system", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Architecture: ptr.To("amd64"),
+				CapabilityFlavors: []apisgdc.MachineImageFlavor{
+					{Image: "gardenlinux-1443.1-amd64"},
+				},
+			}),
+		},
+		{
+			name: "rejects foreign project on create",
+			ncp: buildTestNCP("victim-project", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "victim-image",
+				Architecture: ptr.To("amd64"),
+			}),
+			wantErrContain: `machine image project "victim-project" is not allowed`,
+		},
+		{
+			name: "rejects foreign project on update",
+			ncp: buildTestNCP("victim-project", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "victim-image",
+				Architecture: ptr.To("amd64"),
+			}),
+			isUpdate:       true,
+			wantErrContain: `machine image project "victim-project" is not allowed`,
+		},
+		{
+			name: "rejects non-DNS-1123 project name",
+			ncp: buildTestNCP("BAD_PROJECT", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "gardenlinux-1443.1",
+				Architecture: ptr.To("amd64"),
+			}),
+			wantErrContain: "must be a DNS-1123 label",
+		},
+		{
+			name: "rejects empty image reference",
+			ncp: buildTestNCP("", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "",
+				Architecture: ptr.To("amd64"),
+			}),
+			wantErrContain: "must provide an image",
+		},
+		{
+			name: "rejects path traversal in image reference",
+			ncp: buildTestNCP("", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "../victim/image",
+				Architecture: ptr.To("amd64"),
+			}),
+			wantErrContain: "path traversal",
+		},
+		{
+			name: "rejects whitespace and YAML injection in image reference",
+			ncp: buildTestNCP("", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "image\n---\nkind: Secret",
+				Architecture: ptr.To("amd64"),
+			}),
+			wantErrContain: "whitespace or control characters",
+		},
+		{
+			name: "rejects shell metacharacters in image reference",
+			ncp: buildTestNCP("", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "image$(whoami)",
+				Architecture: ptr.To("amd64"),
+			}),
+			wantErrContain: "valid image name or relative path",
+		},
+		{
+			name: "rejects quotes in image reference on update",
+			ncp: buildTestNCP("", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        `image"injected`,
+				Architecture: ptr.To("amd64"),
+			}),
+			isUpdate:       true,
+			wantErrContain: "valid image name or relative path",
+		},
+		{
+			name: "rejects malicious capabilityFlavor image reference",
+			ncp: buildTestNCP("vm-system", apisgdc.MachineImageVersion{
+				Version:      "1.0.0",
+				Image:        "gardenlinux-1443.1",
+				Architecture: ptr.To("amd64"),
+				CapabilityFlavors: []apisgdc.MachineImageFlavor{
+					{Image: "bad/../flavor"},
+				},
+			}),
+			wantErrContain: "path traversal",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithIndex(&v1beta1.Shoot{}, ".spec.cloudProfile.name", indexShootCloudProfileName).
+				WithRuntimeObjects(parentWithAllowlist.DeepCopy()).
+				Build()
+			validator := NewNamespacedCloudProfileValidator(fakemanager.NewManager(c))
+			var oldObj client.Object
+			if tt.isUpdate {
+				oldObj = validNCP.DeepCopy()
+			}
+			err := validator.Validate(context.Background(), tt.ncp, oldObj)
+			if tt.wantErrContain == "" {
+				if err != nil {
+					t.Fatalf("Validate() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate() error = nil, want error containing %q", tt.wantErrContain)
+			}
+			if !strings.Contains(err.Error(), tt.wantErrContain) {
+				t.Errorf("Validate() error = %v, want error containing %q", err, tt.wantErrContain)
+			}
+		})
+	}
+}
