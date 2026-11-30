@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/rest"
 	ptrutil "k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -166,6 +167,13 @@ func (a *actuator) reconcile(ctx context.Context, log logr.Logger, infrastructur
 	infraConfig, err := a.decodeInfrastructureConfig(infrastructure)
 	if err != nil {
 		return err
+	}
+	if cp == nil || cp.OrgConfig == nil {
+		return fmt.Errorf("cloud profile orgConfig is not set")
+	}
+	// Enforce parent subnet project authorization as defense-in-depth at reconcile time.
+	if errs := validateParentSubnetProjects(infraConfig, serviceAccount.Project, cp.OrgConfig, field.NewPath("spec", "providerConfig")); len(errs) > 0 {
+		return fmt.Errorf("terminal error: %w", errs.ToAggregate())
 	}
 	globalKubeClient, zonalKubeClients, err := a.createKubeClients(ctx, cp, infraConfig, serviceAccount)
 	if err != nil {
@@ -795,6 +803,14 @@ func deleteZonalSubnet(ctx context.Context, zonalKubeClient client.Client, names
 
 // Helper method to create the kubeclients
 func (a *actuator) createKubeClients(ctx context.Context, cp *gdcapis.CloudProfileConfig, infraConfig *gdcapis.InfrastructureConfig, serviceAccount *auth.ServiceAccount) (client.Client, map[string]client.WithWatch, error) {
+	if cp == nil || cp.OrgConfig == nil {
+		return nil, nil, fmt.Errorf("cloud profile orgConfig is not set")
+	}
+	if serviceAccount.TokenURI != "" {
+		if err := gdc.ValidateTokenURIForCloudProfile(serviceAccount.TokenURI, cp.OrgConfig); err != nil {
+			return nil, nil, fmt.Errorf("terminal error: %w", err)
+		}
+	}
 	zonalKubeClients := map[string]client.WithWatch{}
 	cfg := &gdcclient.OrgClusterConfig{
 		CAData: cp.OrgConfig.CAData,
@@ -828,16 +844,7 @@ func (a *actuator) createKubeClients(ctx context.Context, cp *gdcapis.CloudProfi
 // decodeInfrastructureConfig extracts the raw object from the Infrastructure CR
 // and decodes the raw bytes into an `InfrastructureConfig` object.
 func (a *actuator) decodeInfrastructureConfig(infra *extensionsv1alpha1.Infrastructure) (*gdcapis.InfrastructureConfig, error) {
-	pc := infra.Spec.ProviderConfig
-	if pc == nil || len(pc.Raw) == 0 {
-		return nil, fmt.Errorf("provider config is not specified")
-	}
-
-	config := &gdcapis.InfrastructureConfig{}
-	if _, _, err := a.decoder.Decode(pc.Raw, nil, config); err != nil {
-		return nil, fmt.Errorf("decode infrastructure config: %w", err)
-	}
-	return config, nil
+	return decodeInfrastructureConfig(a.decoder, infra)
 }
 
 // check if zone configured in infrastructure config also exist in cloudprofile

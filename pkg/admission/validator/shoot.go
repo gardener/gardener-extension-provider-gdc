@@ -24,6 +24,7 @@ import (
 	"github.com/gardener/gardener/pkg/api/core/helper"
 	"github.com/gardener/gardener/pkg/apis/core"
 	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
+	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	"github.com/gardener/gardener/pkg/utils/gardener"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc/validation"
+	gdcext "github.com/gardener/gardener-extension-provider-gdc/pkg/gdc"
 )
 
 var (
@@ -161,47 +163,154 @@ func (s *shoot) validateUpdate(ctx context.Context, oldShoot, currentShoot *core
 }
 
 func (s *shoot) validateNodeCIDRNotOverlap(ctx context.Context, infrastructureConfig *gdc.InfrastructureConfig, shoot *core.Shoot) *field.Error {
+	_, currentNodeCIDR, err := net.ParseCIDR(infrastructureConfig.Networks.NodeCIDR)
+	if err != nil {
+		return field.Invalid(infrastructureConfigPath.Child("nodecidr"), infrastructureConfig.Networks.NodeCIDR, fmt.Sprintf("error parsing infraConfig NodeCIDR: %v", err.Error()))
+	}
+
+	ncpCache := make(map[client.ObjectKey]string)
+	currentRootProfile, err := s.resolveRootCloudProfileName(ctx, shoot.Namespace, buildCoreCloudProfileReference(shoot), ncpCache)
+	if err != nil {
+		return field.InternalError(infrastructureConfigPath.Child("nodecidr"), fmt.Errorf("error resolving root cloud profile for shoot: %w", err))
+	}
+
 	shootList := &gardencorev1beta1.ShootList{}
 	if err := s.client.List(ctx, shootList); err != nil {
 		return field.InternalError(infrastructureConfigPath.Child("nodecidr"), fmt.Errorf("error listing shoot CRs: %v", err))
 	}
 
-	_, currentNodeCIDR, err := net.ParseCIDR(infrastructureConfig.Networks.NodeCIDR)
-	if err != nil {
-		return field.Invalid(infrastructureConfigPath.Child("nodecidr"), currentNodeCIDR.String(), fmt.Sprintf("error parsing infraConfig NodeCIDR: %v", err.Error()))
-	}
-	shootName := shoot.Name
-	for _, otherShoot := range shootList.Items {
-		if shootName == otherShoot.Name {
+	for i := range shootList.Items {
+		otherShoot := &shootList.Items[i]
+		if shoot.Namespace == otherShoot.Namespace && shoot.Name == otherShoot.Name {
 			continue
 		}
-		// Skip shoots that are not in the same cloud profile (= not in the same organization)
-		if shoot.Spec.CloudProfile.Name != otherShoot.Spec.CloudProfile.Name {
+		if otherShoot.Spec.Provider.Type != "" && otherShoot.Spec.Provider.Type != gdcext.Type {
 			continue
 		}
 		if otherShoot.Spec.Provider.InfrastructureConfig == nil {
 			continue
 		}
-		otherInfraConfig, _ := DecodeInfrastructureConfig(s.decoder, otherShoot.Spec.Provider.InfrastructureConfig)
-		if otherInfraConfig != nil {
-			_, otherCIDR, _ := net.ParseCIDR(otherInfraConfig.Networks.NodeCIDR)
-			if cidrOverlap(otherCIDR, currentNodeCIDR) {
-				// Shoots in other namespaces belong to other projects: do not disclose their names or
-				// node ranges to the requester. The details are logged for operators instead.
-				detail := fmt.Sprintf("NodeCIDR \"%s\" overlaps with the nodeCIDR of another shoot using the same cloud profile", currentNodeCIDR.String())
-				if otherShoot.Namespace == shoot.Namespace {
-					detail = fmt.Sprintf("NodeCIDR \"%s\" overlaps with the nodeCIDR \"%s\" of shoot with name \"%q\"", currentNodeCIDR.String(), otherCIDR.String(), otherShoot.Name)
-				} else {
-					logger.Info("Rejecting shoot because its NodeCIDR overlaps with a shoot in another namespace",
-						"shoot", client.ObjectKey{Namespace: shoot.Namespace, Name: shoot.Name}.String(), "nodeCIDR", currentNodeCIDR.String(),
-						"otherShoot", client.ObjectKey{Namespace: otherShoot.Namespace, Name: otherShoot.Name}.String(), "otherNodeCIDR", otherCIDR.String())
-				}
-				return field.Invalid(infrastructureConfigPath.Child("nodecidr"), currentNodeCIDR.String(), detail)
+
+		// Resolve both shoots to their root CloudProfile so shoots referencing
+		// NamespacedCloudProfiles are compared against all shoots in the same organization.
+		otherRootProfile, err := s.resolveRootCloudProfileName(ctx, otherShoot.Namespace, gardener.BuildV1beta1CloudProfileReference(otherShoot), ncpCache)
+		if err != nil {
+			logger.Error(err, "Failed to resolve root CloudProfile of existing shoot during NodeCIDR overlap validation",
+				"shoot", client.ObjectKey{Namespace: shoot.Namespace, Name: shoot.Name}.String(),
+				"otherShoot", client.ObjectKey{Namespace: otherShoot.Namespace, Name: otherShoot.Name}.String())
+			if otherShoot.Namespace == shoot.Namespace {
+				return field.InternalError(infrastructureConfigPath.Child("nodecidr"),
+					fmt.Errorf("error resolving cloud profile of existing shoot %q: %w", otherShoot.Name, err))
 			}
+			return field.InternalError(infrastructureConfigPath.Child("nodecidr"),
+				fmt.Errorf("error resolving cloud profile of an existing shoot"))
+		}
+		if currentRootProfile != otherRootProfile {
+			continue
+		}
+
+		otherInfraConfig, err := DecodeInfrastructureConfig(s.lenientDecoder, otherShoot.Spec.Provider.InfrastructureConfig)
+		if err != nil {
+			logger.Error(err, "Failed to decode InfrastructureConfig of existing shoot during NodeCIDR overlap validation",
+				"shoot", client.ObjectKey{Namespace: shoot.Namespace, Name: shoot.Name}.String(),
+				"otherShoot", client.ObjectKey{Namespace: otherShoot.Namespace, Name: otherShoot.Name}.String())
+			if otherShoot.Namespace == shoot.Namespace {
+				return field.InternalError(infrastructureConfigPath.Child("nodecidr"),
+					fmt.Errorf("error decoding infrastructureConfig of existing shoot %q: %w", otherShoot.Name, err))
+			}
+			return field.InternalError(infrastructureConfigPath.Child("nodecidr"),
+				fmt.Errorf("error decoding infrastructureConfig of an existing shoot using the same cloud profile"))
+		}
+
+		_, otherCIDR, err := net.ParseCIDR(otherInfraConfig.Networks.NodeCIDR)
+		if err != nil || otherCIDR == nil {
+			logger.Error(err, "Failed to parse NodeCIDR of existing shoot during NodeCIDR overlap validation",
+				"shoot", client.ObjectKey{Namespace: shoot.Namespace, Name: shoot.Name}.String(),
+				"otherShoot", client.ObjectKey{Namespace: otherShoot.Namespace, Name: otherShoot.Name}.String(),
+				"otherNodeCIDR", otherInfraConfig.Networks.NodeCIDR)
+			if otherShoot.Namespace == shoot.Namespace {
+				return field.InternalError(infrastructureConfigPath.Child("nodecidr"),
+					fmt.Errorf("error parsing NodeCIDR %q of existing shoot %q: %v", otherInfraConfig.Networks.NodeCIDR, otherShoot.Name, err))
+			}
+			return field.InternalError(infrastructureConfigPath.Child("nodecidr"),
+				fmt.Errorf("error parsing NodeCIDR of an existing shoot using the same cloud profile"))
+		}
+
+		if cidrOverlap(otherCIDR, currentNodeCIDR) {
+			// Shoots in other namespaces belong to other projects: do not disclose their names or
+			// node ranges to the requester. The details are logged for operators instead.
+			detail := fmt.Sprintf("NodeCIDR \"%s\" overlaps with the nodeCIDR of another shoot using the same cloud profile", currentNodeCIDR.String())
+			if otherShoot.Namespace == shoot.Namespace {
+				detail = fmt.Sprintf("NodeCIDR \"%s\" overlaps with the nodeCIDR \"%s\" of shoot with name \"%q\"", currentNodeCIDR.String(), otherCIDR.String(), otherShoot.Name)
+			} else {
+				logger.Info("Rejecting shoot because its NodeCIDR overlaps with a shoot in another namespace",
+					"shoot", client.ObjectKey{Namespace: shoot.Namespace, Name: shoot.Name}.String(), "nodeCIDR", currentNodeCIDR.String(),
+					"otherShoot", client.ObjectKey{Namespace: otherShoot.Namespace, Name: otherShoot.Name}.String(), "otherNodeCIDR", otherCIDR.String())
+			}
+			return field.Invalid(infrastructureConfigPath.Child("nodecidr"), currentNodeCIDR.String(), detail)
 		}
 	}
 
 	return nil
+}
+
+func buildCoreCloudProfileReference(shoot *core.Shoot) *gardencorev1beta1.CloudProfileReference {
+	if shoot == nil {
+		return nil
+	}
+	if shoot.Spec.CloudProfile != nil {
+		kind := shoot.Spec.CloudProfile.Kind
+		if kind == "" {
+			kind = v1beta1constants.CloudProfileReferenceKindCloudProfile
+		}
+		return &gardencorev1beta1.CloudProfileReference{
+			Kind: kind,
+			Name: shoot.Spec.CloudProfile.Name,
+		}
+	}
+	//nolint:staticcheck // SA1019: CloudProfileName remains supported as a fallback when CloudProfile is unset.
+	if shoot.Spec.CloudProfileName != nil && *shoot.Spec.CloudProfileName != "" {
+		return &gardencorev1beta1.CloudProfileReference{
+			Kind: v1beta1constants.CloudProfileReferenceKindCloudProfile,
+			Name: *shoot.Spec.CloudProfileName, //nolint:staticcheck // SA1019: CloudProfileName remains supported as a fallback when CloudProfile is unset.
+		}
+	}
+	return nil
+}
+
+func (s *shoot) resolveRootCloudProfileName(
+	ctx context.Context,
+	namespace string,
+	ref *gardencorev1beta1.CloudProfileReference,
+	ncpCache map[client.ObjectKey]string,
+) (string, error) {
+	if ref == nil || ref.Name == "" {
+		return "", fmt.Errorf("cloud profile reference is not set")
+	}
+
+	switch ref.Kind {
+	case "", v1beta1constants.CloudProfileReferenceKindCloudProfile:
+		return ref.Name, nil
+	case v1beta1constants.CloudProfileReferenceKindNamespacedCloudProfile:
+		key := client.ObjectKey{Namespace: namespace, Name: ref.Name}
+		if parentName, ok := ncpCache[key]; ok {
+			return parentName, nil
+		}
+		ncp := &gardencorev1beta1.NamespacedCloudProfile{}
+		if err := s.client.Get(ctx, key, ncp); err != nil {
+			return "", fmt.Errorf("failed to get NamespacedCloudProfile %q: %w", key.String(), err)
+		}
+		if ncp.Spec.Parent.Kind != "" && ncp.Spec.Parent.Kind != v1beta1constants.CloudProfileReferenceKindCloudProfile {
+			return "", fmt.Errorf("unsupported parent kind %q for NamespacedCloudProfile %q", ncp.Spec.Parent.Kind, key.String())
+		}
+		if ncp.Spec.Parent.Name == "" {
+			return "", fmt.Errorf("NamespacedCloudProfile %q has an empty parent CloudProfile name", key.String())
+		}
+		ncpCache[key] = ncp.Spec.Parent.Name
+		return ncp.Spec.Parent.Name, nil
+	default:
+		return "", fmt.Errorf("unsupported cloud profile reference kind %q", ref.Kind)
+	}
 }
 
 type validationContext struct {

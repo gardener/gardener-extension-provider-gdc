@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"encoding/pem"
 	"fmt"
+	"net"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -25,10 +27,46 @@ import (
 	"github.com/gardener/gardener/pkg/api/core/helper"
 	"github.com/gardener/gardener/pkg/apis/core"
 	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	apisgdc "github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc"
 )
+
+const maxMachineImageRefLength = 512
+
+// machineImageSegmentRegexp matches a single safe path segment of a VM image reference.
+var machineImageSegmentRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// ValidateMachineImageRef validates that a machine image reference is non-empty,
+// contains no whitespace, control characters, quotes, shell metacharacters, or
+// path traversal sequences, and consists of valid slash-separated segments.
+func ValidateMachineImageRef(image string, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	if len(image) == 0 {
+		allErrs = append(allErrs, field.Required(fldPath, "must provide an image"))
+		return allErrs
+	}
+	if len(image) > maxMachineImageRefLength {
+		allErrs = append(allErrs, field.Invalid(fldPath, image, fmt.Sprintf("must be no more than %d characters", maxMachineImageRefLength)))
+		return allErrs
+	}
+	if strings.ContainsFunc(image, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		allErrs = append(allErrs, field.Invalid(fldPath, image, "must not contain whitespace or control characters"))
+		return allErrs
+	}
+	if strings.Contains(image, "..") {
+		allErrs = append(allErrs, field.Invalid(fldPath, image, "must not contain '..' path traversal sequences"))
+		return allErrs
+	}
+	for _, segment := range strings.Split(image, "/") {
+		if segment == "" || !machineImageSegmentRegexp.MatchString(segment) {
+			allErrs = append(allErrs, field.Invalid(fldPath, image, "must be a valid image name or relative path using alphanumeric characters, '.', '_', '-', and '/'"))
+			return allErrs
+		}
+	}
+	return allErrs
+}
 
 // ValidateCloudProfileConfig validates a CloudProfileConfig object.
 func ValidateCloudProfileConfig(cpConfig *apisgdc.CloudProfileConfig, machineImages []core.MachineImage, fldPath *field.Path, allowedRegions map[string]bool) field.ErrorList {
@@ -50,17 +88,15 @@ func validateVersions(versionsConfig []apisgdc.MachineImageVersion, versions []c
 		for j, versionConfig := range versionsConfig {
 			jdxPath := fldPath.Index(j)
 			if version.Version == versionConfig.Version {
-				if len(versionConfig.Image) == 0 {
-					allErrs = append(allErrs, field.Required(jdxPath.Child("image"), "must provide an image"))
-				} else {
-					allErrs = append(allErrs, validateSafeScalar(versionConfig.Image, jdxPath.Child("image"))...)
+				if len(versionConfig.CapabilityFlavors) == 0 || len(versionConfig.Image) > 0 {
+					allErrs = append(allErrs, ValidateMachineImageRef(versionConfig.Image, jdxPath.Child("image"))...)
 				}
 				for k, flavor := range versionConfig.CapabilityFlavors {
-					if flavor.Image != "" {
-						allErrs = append(allErrs, validateSafeScalar(flavor.Image, jdxPath.Child("capabilityFlavors").Index(k).Child("image"))...)
-					}
+					allErrs = append(allErrs, ValidateMachineImageRef(flavor.Image, jdxPath.Child("capabilityFlavors").Index(k).Child("image"))...)
 				}
-				if !slices.Contains(v1beta1constants.ValidArchitectures, *versionConfig.Architecture) {
+				if versionConfig.Architecture == nil {
+					allErrs = append(allErrs, field.NotSupported(jdxPath.Child("architecture"), "", v1beta1constants.ValidArchitectures))
+				} else if !slices.Contains(v1beta1constants.ValidArchitectures, *versionConfig.Architecture) {
 					allErrs = append(allErrs, field.NotSupported(jdxPath.Child("architecture"), *versionConfig.Architecture, v1beta1constants.ValidArchitectures))
 				}
 				processed = true
@@ -78,13 +114,18 @@ func validateVersions(versionsConfig []apisgdc.MachineImageVersion, versions []c
 func validateMachineImages(cpConfig *apisgdc.CloudProfileConfig, machineImages []core.MachineImage, machineImagesPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 
+	for i, imageConfig := range cpConfig.MachineImages {
+		if imageConfig.Project != "" {
+			if errs := k8svalidation.IsDNS1123Label(imageConfig.Project); len(errs) > 0 {
+				allErrs = append(allErrs, field.Invalid(machineImagesPath.Index(i).Child("project"), imageConfig.Project, fmt.Sprintf("must be a DNS-1123 label: %s", strings.Join(errs, "; "))))
+			}
+		}
+	}
+
 	for _, image := range machineImages {
 		var processed bool
 		for i, imageConfig := range cpConfig.MachineImages {
 			if image.Name == imageConfig.Name {
-				if imageConfig.Project != "" {
-					allErrs = append(allErrs, validateSafeScalar(imageConfig.Project, machineImagesPath.Index(i).Child("project"))...)
-				}
 				allErrs = append(allErrs, validateVersions(imageConfig.Versions, helper.ToExpirableVersions(image.Versions), machineImagesPath.Index(i).Child("versions"))...)
 				processed = true
 				break
@@ -123,7 +164,65 @@ func ValidateOrgConfig(cpConfig *apisgdc.CloudProfileConfig, orgFieldsPath *fiel
 	}
 
 	allErrs = append(allErrs, validateRegistryConfig(cpConfig.OrgConfig, orgFieldsPath)...)
+	allErrs = append(allErrs, validateDNS1123ProjectList(cpConfig.OrgConfig.AllowedParentSubnetProjects, orgFieldsPath.Child("allowedParentSubnetProjects"))...)
+	allErrs = append(allErrs, validateDNS1123ProjectList(cpConfig.OrgConfig.AllowedImageProjects, orgFieldsPath.Child("allowedImageProjects"))...)
+	allErrs = append(allErrs, validateAllowedTokenURIHosts(cpConfig.OrgConfig.AllowedTokenURIHosts, orgFieldsPath.Child("allowedTokenURIHosts"))...)
 
+	return allErrs
+}
+
+func validateDNS1123ProjectList(projects []string, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	for i, project := range projects {
+		if errs := k8svalidation.IsDNS1123Label(project); len(errs) > 0 {
+			allErrs = append(allErrs, field.Invalid(fldPath.Index(i), project, fmt.Sprintf("must be a DNS-1123 label: %s", strings.Join(errs, "; "))))
+		}
+	}
+	return allErrs
+}
+
+func validateAllowedTokenURIHosts(hosts []string, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	for i, host := range hosts {
+		entryPath := fldPath.Index(i)
+		if host == "" {
+			allErrs = append(allErrs, field.Invalid(entryPath, host, "must not be empty"))
+			continue
+		}
+		if strings.ContainsFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			allErrs = append(allErrs, field.Invalid(entryPath, host, "must not contain whitespace or control characters"))
+			continue
+		}
+		if strings.HasPrefix(host, "*.") {
+			domain := strings.TrimPrefix(host, "*.")
+			if strings.Count(domain, ".") < 1 {
+				allErrs = append(allErrs, field.Invalid(entryPath, host, "wildcard host pattern must include at least two domain labels after '*.'"))
+				continue
+			}
+			if errs := k8svalidation.IsDNS1123Subdomain(domain); len(errs) > 0 {
+				allErrs = append(allErrs, field.Invalid(entryPath, host, fmt.Sprintf("wildcard domain must be a valid DNS-1123 subdomain: %s", strings.Join(errs, "; "))))
+				continue
+			}
+			if domain == "localhost" || strings.HasSuffix(domain, ".localhost") {
+				allErrs = append(allErrs, field.Invalid(entryPath, host, "must not target localhost"))
+				continue
+			}
+			continue
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+				allErrs = append(allErrs, field.Invalid(entryPath, host, "must not target loopback, link-local, or unspecified IP addresses"))
+			}
+			continue
+		}
+		if errs := k8svalidation.IsDNS1123Subdomain(host); len(errs) > 0 {
+			allErrs = append(allErrs, field.Invalid(entryPath, host, fmt.Sprintf("must be a valid DNS-1123 subdomain, '*.<domain>' pattern, or IP address: %s", strings.Join(errs, "; "))))
+			continue
+		}
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+			allErrs = append(allErrs, field.Invalid(entryPath, host, "must not target localhost"))
+		}
+	}
 	return allErrs
 }
 

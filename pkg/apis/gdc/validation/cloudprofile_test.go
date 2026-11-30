@@ -137,6 +137,35 @@ func TestValidateCloudProfileConfig_Success(t *testing.T) {
 			},
 			allowedRegions: allowedRegions,
 		},
+		{
+			name: "orgConfig - optional allowlists configured (valid)",
+			cloudProfileConfig: &apisgdc.CloudProfileConfig{
+				MachineImages: []apisgdc.MachineImages{
+					{
+						Name:    "img",
+						Project: "vm-system",
+						Versions: []apisgdc.MachineImageVersion{
+							{
+								Version:      "1.0",
+								Image:        "ubuntu-22.04-v20250809-gdch",
+								Architecture: ptr.To("amd64"),
+							},
+						},
+					},
+				},
+				OrgConfig: &apisgdc.OrgConfig{
+					GlobalManagementAPI:         "https://global-api.org1.zone-a.example.com",
+					Zones:                       []*apisgdc.ZoneEndpoints{{Name: "test-region-1-zone-1", ManagementAPI: "https://management-kube.apiserver.org1.zone-a.example.com", InfrastructureAPI: "https://infra-kube.apiserver.org1.zone-a.example.com"}},
+					AllowedParentSubnetProjects: []string{"platform", "shared-net"},
+					AllowedImageProjects:        []string{"shared-images"},
+					AllowedTokenURIHosts:        []string{"service-accounts.org1.example.com", "*.org1.zone-a.example.com", "10.200.0.10"},
+				},
+			},
+			machineImages: []core.MachineImage{
+				{Name: "img", Versions: []core.MachineImageVersion{{ExpirableVersion: core.ExpirableVersion{Version: "1.0"}}}},
+			},
+			allowedRegions: allowedRegions,
+		},
 	}
 
 	for _, tt := range tests {
@@ -525,6 +554,53 @@ func TestValidateCloudProfileConfig_Errors(t *testing.T) {
 			},
 			allowedRegions: allowedRegions,
 			wantErrors:     []string{"orgConfig.caData"},
+		},
+		{
+			name: "orgConfig - invalid allowlist entries",
+			cloudProfileConfig: &apisgdc.CloudProfileConfig{
+				MachineImages: []apisgdc.MachineImages{
+					{
+						Name:    "img",
+						Project: "INVALID_PROJECT",
+						Versions: []apisgdc.MachineImageVersion{
+							{
+								Version:      "1.0",
+								Image:        "../escape/image",
+								Architecture: ptr.To("amd64"),
+								CapabilityFlavors: []apisgdc.MachineImageFlavor{
+									{Image: "img$(whoami)"},
+								},
+							},
+						},
+					},
+				},
+				OrgConfig: &apisgdc.OrgConfig{
+					GlobalManagementAPI:         "test-global-api",
+					Zones:                       []*apisgdc.ZoneEndpoints{{Name: "test-region-1-zone-1", ManagementAPI: "test-management-api", InfrastructureAPI: "test-infra-api"}},
+					AllowedParentSubnetProjects: []string{"valid-proj", "INVALID_NS", ""},
+					AllowedImageProjects:        []string{"bad/project"},
+					AllowedTokenURIHosts:        []string{"", "*.com", "localhost", "127.0.0.1", "169.254.169.254", "https://sts.example.com", "bad host"},
+				},
+			},
+			machineImages: []core.MachineImage{
+				{Name: "img", Versions: []core.MachineImageVersion{{ExpirableVersion: core.ExpirableVersion{Version: "1.0"}}}},
+			},
+			allowedRegions: allowedRegions,
+			wantErrors: []string{
+				"machineImages[0].project",
+				"machineImages[0].versions[0].image",
+				"machineImages[0].versions[0].capabilityFlavors[0].image",
+				"orgConfig.allowedParentSubnetProjects[1]",
+				"orgConfig.allowedParentSubnetProjects[2]",
+				"orgConfig.allowedImageProjects[0]",
+				"orgConfig.allowedTokenURIHosts[0]",
+				"orgConfig.allowedTokenURIHosts[1]",
+				"orgConfig.allowedTokenURIHosts[2]",
+				"orgConfig.allowedTokenURIHosts[3]",
+				"orgConfig.allowedTokenURIHosts[4]",
+				"orgConfig.allowedTokenURIHosts[5]",
+				"orgConfig.allowedTokenURIHosts[6]",
+			},
 		},
 	}
 
