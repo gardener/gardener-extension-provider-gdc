@@ -145,6 +145,7 @@ func TestActuator_ZonalBucket_Reconcile(t *testing.T) {
 		expectErrContains                  string
 		expectedRequestChecksumCalculation string
 		expectedResponseChecksumValidation string
+		expectedAccessKeyID                string // defaults to testAccessKeyID
 	}{
 		{
 			name: "should succeed and create bucket if it does not exist",
@@ -159,6 +160,40 @@ func TestActuator_ZonalBucket_Reconcile(t *testing.T) {
 			},
 			newBucket: true,
 			expectErr: false,
+		},
+		{
+			name: "should use the access key issued for the bucket's storage class",
+			initialGardenObjects: []client.Object{
+				baseBackupBucket.DeepCopy(),
+				credentialSecret.DeepCopy(),
+			},
+			initialMgmtObjects: []client.Object{
+				testNamespace.DeepCopy(),
+				func() *objectv1.Bucket {
+					b := newBucket(backupBucketName, true)
+					b.Spec.StorageClass = objectv1.Nearline
+					return b
+				}(),
+				newProjectAccessKeySecret("nl-sa-1", "nearlineKeyID"),
+				newProjectAccessKeySecret("std-sa-1", "standardKeyID"),
+			},
+			expectedAccessKeyID: "nearlineKeyID",
+		},
+		{
+			name: "should succeed when orgClusterURL has no scheme",
+			initialGardenObjects: []client.Object{
+				baseBackupBucket.DeepCopy(),
+				func() *corev1.Secret {
+					s := credentialSecret.DeepCopy()
+					s.Data["gdch-config"] = []byte(`{"caData": "ZmFrZS1jYWRhdGE=", "orgClusterURL": "management-kube.apiserver.gdc1.us-west16-c.s.gpcdemolabs.com:443"}`)
+					return s
+				}(),
+			},
+			initialMgmtObjects: []client.Object{
+				testNamespace.DeepCopy(),
+				newBucket(backupBucketName, true),
+				accessKeySecret.DeepCopy(),
+			},
 		},
 		{
 			name: "should succeed if bucket already exists",
@@ -333,9 +368,14 @@ func TestActuator_ZonalBucket_Reconcile(t *testing.T) {
 					respChecksum = gdc.ChecksumWhenRequired
 				}
 
+				accessKeyID := tc.expectedAccessKeyID
+				if accessKeyID == "" {
+					accessKeyID = testAccessKeyID
+				}
+
 				expectedSecretData := map[string][]byte{
 					"backup_secret.json": mustMarshalJSON(t, map[string]interface{}{
-						"accessKeyID":                testAccessKeyID,
+						"accessKeyID":                accessKeyID,
 						"secretAccessKey":            testSecretAccessKey,
 						"endpoint":                   expectedBucketStatus.Endpoint,
 						"region":                     expectedBucketStatus.Region,
@@ -345,7 +385,7 @@ func TestActuator_ZonalBucket_Reconcile(t *testing.T) {
 						"responseChecksumValidation": respChecksum,
 						"trustedCaCert":              "fake-cadata",
 					}),
-					"accessKeyID":                []byte(testAccessKeyID),
+					"accessKeyID":                []byte(accessKeyID),
 					"secretAccessKey":            []byte(testSecretAccessKey),
 					"endpoint":                   []byte(expectedBucketStatus.Endpoint),
 					"region":                     []byte(expectedBucketStatus.Region),
@@ -376,6 +416,17 @@ func TestActuator_ZonalBucket_Reconcile(t *testing.T) {
 							t.Errorf("unexpected data for flat key %q (-want +got):\n%s", key, diff)
 						}
 					}
+				}
+				// Verify backup_secret.json contains only the expected S3 configuration and excludes org API credentials.
+				var gotBackupSecretJSON, wantBackupSecretJSON map[string]interface{}
+				if err := json.Unmarshal(secret.Data[gdcconstants.BackupSecretJSONField], &gotBackupSecretJSON); err != nil {
+					t.Fatalf("failed to unmarshal actual %s: %v", gdcconstants.BackupSecretJSONField, err)
+				}
+				if err := json.Unmarshal(expectedSecretData[gdcconstants.BackupSecretJSONField], &wantBackupSecretJSON); err != nil {
+					t.Fatalf("failed to unmarshal expected %s: %v", gdcconstants.BackupSecretJSONField, err)
+				}
+				if diff := cmp.Diff(wantBackupSecretJSON, gotBackupSecretJSON); diff != "" {
+					t.Errorf("unexpected %s content (-want +got):\n%s", gdcconstants.BackupSecretJSONField, diff)
 				}
 				// Also check that there are no extra keys in the secret
 				if len(secret.Data) != len(expectedSecretData) { // +1 for backup_secret.json
@@ -687,6 +738,17 @@ func TestActuator_DualZoneBucket_Reconcile(t *testing.T) {
 						}
 					}
 				}
+				// Verify backup_secret.json contains only the expected S3 configuration and excludes org API credentials.
+				var gotBackupSecretJSON, wantBackupSecretJSON map[string]interface{}
+				if err := json.Unmarshal(secret.Data[gdcconstants.BackupSecretJSONField], &gotBackupSecretJSON); err != nil {
+					t.Fatalf("failed to unmarshal actual %s: %v", gdcconstants.BackupSecretJSONField, err)
+				}
+				if err := json.Unmarshal(expectedSecretData[gdcconstants.BackupSecretJSONField], &wantBackupSecretJSON); err != nil {
+					t.Fatalf("failed to unmarshal expected %s: %v", gdcconstants.BackupSecretJSONField, err)
+				}
+				if diff := cmp.Diff(wantBackupSecretJSON, gotBackupSecretJSON); diff != "" {
+					t.Errorf("unexpected %s content (-want +got):\n%s", gdcconstants.BackupSecretJSONField, diff)
+				}
 				// Also check that there are no extra keys in the secret
 				if len(secret.Data) != len(expectedSecretData) { // +1 for backup_secret.json
 					t.Errorf("secret.Data has an unexpected number of keys. got %d, want %d", len(secret.Data), len(expectedSecretData))
@@ -748,6 +810,29 @@ func TestActuator_ZonalBucket_Delete(t *testing.T) {
 		err = testClient.Get(context.TODO(), client.ObjectKey{Name: secretName, Namespace: generatedSecretNamespace}, &corev1.Secret{})
 		if !apierrors.IsNotFound(err) {
 			t.Errorf("expected generated secret to be deleted from seed cluster, but it was not. err: %v", err)
+		}
+	})
+
+	t.Run("should delete the bucket when orgClusterURL has no scheme", func(t *testing.T) {
+		schemelessSecret := credentialSecret.DeepCopy()
+		schemelessSecret.Data["gdch-config"] = []byte(`{"caData": "ZmFrZS1jYWRhdGE=", "orgClusterURL": "management-kube.apiserver.gdc1.us-west16-c.s.gpcdemolabs.com:443"}`)
+		orgClient := newTestClient(bucket.DeepCopy())
+		a := &actuator{
+			client: newTestClient(backupBucket.DeepCopy(), schemelessSecret),
+			clientFactory: &mockClientFactory{
+				mockGetOrgClientFn: func(_ *gdcclient.OrgClusterConfig, _ *auth.ServiceAccount, _ *runtime.Scheme) (client.Client, error) {
+					return orgClient, nil
+				},
+			},
+			decoder: serializer.NewCodecFactory(getRuntimeScheme(), serializer.EnableStrict).UniversalDecoder(),
+		}
+
+		if err := a.Delete(context.TODO(), logr.Logger{}, backupBucket.DeepCopy()); err != nil {
+			t.Fatalf("Delete() expected no error but got = %v", err)
+		}
+		err := orgClient.Get(context.TODO(), client.ObjectKey{Name: backupBucketName, Namespace: testProject}, &objectv1.Bucket{})
+		if !apierrors.IsNotFound(err) {
+			t.Errorf("expected bucket to be deleted from org cluster, but it was not. err: %v", err)
 		}
 	})
 
@@ -1036,6 +1121,19 @@ func newBucket(name string, isReady bool) *objectv1.Bucket {
 				},
 			},
 		},
+	}
+}
+
+// newProjectAccessKeySecret returns an access key secret of the test service account in the project namespace.
+func newProjectAccessKeySecret(nameSuffix, accessKeyID string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        objectv1.AccessKeySecretNamePrefix + nameSuffix,
+			Namespace:   testProject,
+			Labels:      map[string]string{objectv1.SubjectTypeLabel: "ServiceAccount"},
+			Annotations: map[string]string{objectv1.SubjectAnnotation: serviceAccountName},
+		},
+		Data: map[string][]byte{"access-key-id": []byte(accessKeyID), "secret-access-key": []byte(testSecretAccessKey)},
 	}
 }
 
@@ -1706,6 +1804,54 @@ func TestLegacyGDC1162Compatibility_FallbackAndDeleteMarkerSweep(t *testing.T) {
 		}
 		if got := bb.Annotations[deleteMarkerSweepKeyMarkerAnnotation]; got != "shoot-9/last-flushed" {
 			t.Fatalf("expected existing resume marker to be preserved across zero-progress timeout, got %q", got)
+		}
+	})
+
+	t.Run("sweeps with the access key issued for the bucket's storage class", func(t *testing.T) {
+		lockedBucket := newBucket(backupBucketName, true)
+		lockedBucket.Spec.StorageClass = objectv1.Nearline
+		lockedBucket.Spec.BucketPolicy = &objectv1.BucketPolicy{
+			LockingPolicy: &objectv1.LockingPolicy{DefaultObjectRetentionDays: ptr.To(int32(1))},
+		}
+		credSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: credentialSecretName, Namespace: testProject},
+			Data: map[string][]byte{
+				"serviceaccount.json": []byte(fmt.Sprintf(`{"Name":%q,"project":%q}`, serviceAccountName, testProject)),
+				"gdch-config":         []byte(`{"caData":"ZmFrZS1jYWRhdGE=","orgClusterURL":"https://management-kube.apiserver.gdc1.us-west16-c.s.gpcdemolabs.com"}`),
+			},
+		}
+		bb := &extensionsv1alpha1.BackupBucket{
+			ObjectMeta: metav1.ObjectMeta{Name: backupBucketName},
+			Spec: extensionsv1alpha1.BackupBucketSpec{
+				Region:    "us-west1",
+				SecretRef: corev1.SecretReference{Name: credentialSecretName, Namespace: testProject},
+			},
+		}
+		orgClient := newTestClient(lockedBucket, newProjectAccessKeySecret("nl-sa-1", "nearlineKeyID"), newProjectAccessKeySecret("std-sa-1", "standardKeyID"))
+		var gotAccessKeyID string
+		a := &actuator{
+			client:  newTestClient(bb, credSecret),
+			decoder: decoder,
+			clientFactory: &mockClientFactory{
+				mockGetOrgClientFn: func(_ *gdcclient.OrgClusterConfig, _ *auth.ServiceAccount, _ *runtime.Scheme) (client.Client, error) {
+					return orgClient, nil
+				},
+				mockNewS3ClientFn: func(config *s3.Config) (s3.Client, error) {
+					gotAccessKeyID = config.AccessKeyId
+					return s3.CreateMockS3Client(s3.MockS3ClientConfig{
+						DeleteExpiredDeleteMarkersFunc: func(context.Context, string, s3.DeleteExpiredDeleteMarkersOptions) (*s3.DeleteExpiredDeleteMarkersResult, error) {
+							return &s3.DeleteExpiredDeleteMarkersResult{Completed: true}, nil
+						},
+					}), nil
+				},
+			},
+		}
+
+		if err := a.Delete(context.Background(), logr.Logger{}, bb); err != nil {
+			t.Fatalf("Delete() failed: %v", err)
+		}
+		if gotAccessKeyID != "nearlineKeyID" {
+			t.Errorf("expected the sweep to use the nearline access key, got %q", gotAccessKeyID)
 		}
 	})
 }

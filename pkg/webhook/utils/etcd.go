@@ -17,6 +17,7 @@ package utils
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	druidv1alpha1 "github.com/gardener/etcd-druid/api/core/v1alpha1"
@@ -31,6 +32,10 @@ import (
 // It sets the backup bucket container and provider for the target etcd resource.
 func EnsureETCDBackup(ctx context.Context, c client.Client, logger logr.Logger, etcd *druidv1alpha1.Etcd) error {
 	if etcd.Spec.Backup.Store != nil {
+		if etcd.Spec.Backup.Store.Container == nil || *etcd.Spec.Backup.Store.Container == "" {
+			return fmt.Errorf("backup store container is empty for etcd %s/%s", etcd.Namespace, etcd.Name)
+		}
+
 		backupBucketList := &extensionsv1alpha1.BackupBucketList{}
 		if err := c.List(ctx, backupBucketList); err != nil {
 			return fmt.Errorf("failed to list BackupBucket resources: %w", err)
@@ -40,19 +45,28 @@ func EnsureETCDBackup(ctx context.Context, c client.Client, logger logr.Logger, 
 			return fmt.Errorf("no backup bucket found for etcd %s/%s", etcd.Namespace, etcd.Name)
 		}
 
-		var backupBucket *extensionsv1alpha1.BackupBucket
 		etcdContainerName := *etcd.Spec.Backup.Store.Container
+		var matches []*extensionsv1alpha1.BackupBucket
 		for i := range backupBucketList.Items {
 			bucket := &backupBucketList.Items[i]
-			if eitherContains(bucket.Name, etcdContainerName) || bucket.Annotations[gdc.FullyQualifiedBucketNameAnnotationKey] == etcdContainerName {
-				backupBucket = bucket
-				logger.Info("Found matching backup bucket for etcd", "etcd", client.ObjectKeyFromObject(etcd), "bucketName", backupBucket.Name)
-				break
+			if bucket.Name == etcdContainerName || bucket.Annotations[gdc.FullyQualifiedBucketNameAnnotationKey] == etcdContainerName {
+				matches = append(matches, bucket)
 			}
 		}
-		if backupBucket == nil {
+		if len(matches) == 0 {
 			return fmt.Errorf("no matching backup bucket found for etcd %s/%s with container name %s", etcd.Namespace, etcd.Name, etcdContainerName)
 		}
+		if len(matches) > 1 {
+			names := make([]string, len(matches))
+			for i, b := range matches {
+				names[i] = b.Name
+			}
+			slices.Sort(names)
+			return fmt.Errorf("multiple matching backup buckets (%s) found for etcd %s/%s with container name %s", strings.Join(names, ", "), etcd.Namespace, etcd.Name, etcdContainerName)
+		}
+
+		backupBucket := matches[0]
+		logger.Info("Found matching backup bucket for etcd", "etcd", client.ObjectKeyFromObject(etcd), "bucketName", backupBucket.Name)
 
 		fqBucketName, exists := backupBucket.Annotations[gdc.FullyQualifiedBucketNameAnnotationKey]
 		if !exists || fqBucketName == "" {
@@ -67,12 +81,4 @@ func EnsureETCDBackup(ctx context.Context, c client.Client, logger logr.Logger, 
 		etcd.Spec.Backup.Store.Provider = &backupProvider
 	}
 	return nil
-}
-
-// eitherContains checks if one string is a substring of the other.
-func eitherContains(s1, s2 string) bool {
-	if len(s1) < len(s2) {
-		s1, s2 = s2, s1
-	}
-	return strings.Contains(s1, s2)
 }
