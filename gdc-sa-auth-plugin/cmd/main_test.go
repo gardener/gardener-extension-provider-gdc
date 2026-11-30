@@ -16,14 +16,20 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"golang.org/x/oauth2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/iam/keys"
 )
 
 func TestCredentialWriter(t *testing.T) {
@@ -78,4 +84,52 @@ func (m *mockTokenSource) Token() (*oauth2.Token, error) {
 		AccessToken: m.token,
 		Expiry:      m.expiry,
 	}, nil
+}
+
+func TestReadJSONCredentials(t *testing.T) {
+	want := &keys.JSONCredentials{
+		Type:          "gdch_service_account",
+		FormatVersion: "1",
+		Project:       "test-project",
+		PrivateKeyID:  "test-key-id",
+		PrivateKey:    "-----BEGIN PRIVATE KEY-----\nRkFLRQ==\n-----END PRIVATE KEY-----\n",
+		Name:          "test-sa",
+		TokenURI:      "https://service-accounts.example.com/authenticate",
+	}
+	rawJSON, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("marshal credentials: %v", err)
+	}
+
+	t.Run("reads raw serviceaccount.json from key-file", func(t *testing.T) {
+		keyPath := filepath.Join(t.TempDir(), "serviceaccount.json")
+		if err := os.WriteFile(keyPath, rawJSON, 0o600); err != nil {
+			t.Fatalf("write key file: %v", err)
+		}
+
+		got, err := readJSONCredentials(keyPath, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("unexpected credentials (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("reads base64-encoded credentials from key-string", func(t *testing.T) {
+		encoded := base64.StdEncoding.EncodeToString(rawJSON)
+		got, err := readJSONCredentials("", encoded)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("unexpected credentials (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("returns error for missing key-file", func(t *testing.T) {
+		if _, err := readJSONCredentials(filepath.Join(t.TempDir(), "missing.json"), ""); err == nil {
+			t.Fatal("expected error for missing key file, got nil")
+		}
+	})
 }

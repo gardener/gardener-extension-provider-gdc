@@ -44,6 +44,7 @@ import (
 	"github.com/gardener/gardener-extension-provider-gdc/charts"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
+	gdcconstants "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/constants"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/kubeconfig"
 	apisgdc "github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/cloudprofile"
@@ -57,6 +58,7 @@ const (
 	cloudControllerManagerServerName     = "cloud-controller-manager-server"
 	csiSnapshotValidationServerName      = gdc.CSISnapshotValidationName + "-server"
 	topologyKey                          = "topology.kubernetes.io/zone"
+	csiCloudProviderKeyFilePath          = "/var/run/secrets/cloudprovider/" + gdcconstants.ServiceAccountJSONField
 )
 
 func secretConfigsFunc(namespace string) []extensionssecretsmanager.SecretConfigWithOptions {
@@ -436,20 +438,12 @@ func (vp *valuesProvider) getCSIControllerChartValues(
 
 	var infraClusterKubeconfigs = make(map[string]string)
 
-	sa := &auth.ServiceAccount{
-		Name:         serviceAccount.Name,
-		PrivateKey:   serviceAccount.PrivateKey,
-		PrivateKeyID: serviceAccount.PrivateKeyID,
-		Project:      serviceAccount.Project,
-		TokenURI:     serviceAccount.TokenURI,
-	}
-
 	generateKubeconfig := func(url string) (string, error) {
 		orgInfraConfig := &gdcclient.OrgClusterConfig{
 			OrgClusterURL: url,
 			CAData:        caData,
 		}
-		return kubeconfig.Raw(orgInfraConfig, sa)
+		return kubeconfig.Raw(orgInfraConfig, serviceAccount.Name, csiCloudProviderKeyFilePath)
 	}
 
 	for _, zone := range cloudProfile.OrgConfig.Zones {
