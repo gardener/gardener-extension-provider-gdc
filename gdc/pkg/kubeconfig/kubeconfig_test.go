@@ -16,8 +16,8 @@ package kubeconfig
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -25,47 +25,38 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/clientcmd/api"
 
-	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
 )
 
 func TestOrgInfrastuctureCluster(t *testing.T) {
 	caData := []byte("fake-ca-data")
-	projectName := "test-project"
 	serverURL := "https://server-url"
-	tokenURI := "https://token-uri"
 	saName := "test-service-account"
-	privateKeyID := "test-private-key-id"
-	privateKey := "fake-private-key"
+	keyFilePath := "/var/run/secrets/cloudprovider/serviceaccount.json"
 
 	orgInfrastructureConfig := &client.OrgClusterConfig{
 		OrgClusterURL: serverURL,
 		CAData:        base64.StdEncoding.EncodeToString(caData),
 	}
 
-	serviceAccount := &auth.ServiceAccount{
-		Name:         saName,
-		Project:      projectName,
-		TokenURI:     tokenURI,
-		PrivateKeyID: privateKeyID,
-		PrivateKey:   privateKey,
-	}
-
-	kubeconfigRaw, err := Raw(orgInfrastructureConfig, serviceAccount)
+	kubeconfigRaw, err := Raw(orgInfrastructureConfig, saName, keyFilePath)
 	if err != nil {
-		t.Errorf("unexpected error: %v", err)
+		t.Fatalf("unexpected error: %v", err)
 	}
 
-	//Parse to validate the Kubeconfig format
+	if strings.Contains(kubeconfigRaw, "--key-string") {
+		t.Errorf("kubeconfig must not pass --key-string on exec argv, got:\n%s", kubeconfigRaw)
+	}
+	if !strings.Contains(kubeconfigRaw, "--key-file="+keyFilePath) {
+		t.Errorf("kubeconfig must pass --key-file=%s on exec argv, got:\n%s", keyFilePath, kubeconfigRaw)
+	}
+
+	// Parse to validate the Kubeconfig format
 	got, err := clientcmd.Load([]byte(kubeconfigRaw))
 	if err != nil {
-		t.Errorf("failed to load config: %v", err)
+		t.Fatalf("failed to load config: %v", err)
 	}
 
-	saJSON, err := json.Marshal(serviceAccount)
-	if err != nil {
-		t.Fatalf("json.Marshal: %v", err)
-	}
 	want := &api.Config{
 		AuthInfos: map[string]*api.AuthInfo{
 			saName: {
@@ -73,8 +64,8 @@ func TestOrgInfrastuctureCluster(t *testing.T) {
 					APIVersion: "client.authentication.k8s.io/v1beta1",
 					Args: []string{
 						"--audience=" + serverURL,
-						"--key-string=" + base64.StdEncoding.EncodeToString(saJSON),
-						"--ca-cert=" + base64.RawStdEncoding.EncodeToString(caData),
+						"--key-file=" + keyFilePath,
+						"--ca-cert=" + base64.StdEncoding.EncodeToString(caData),
 					},
 					Command:         "/gdch-sa-auth-plugin",
 					InteractiveMode: api.IfAvailableExecInteractiveMode,
@@ -105,5 +96,55 @@ func TestOrgInfrastuctureCluster(t *testing.T) {
 
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("unexpected diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestRawValidationErrors(t *testing.T) {
+	validConfig := &client.OrgClusterConfig{
+		OrgClusterURL: "https://server-url",
+		CAData:        base64.StdEncoding.EncodeToString([]byte("fake-ca-data")),
+	}
+
+	tests := []struct {
+		name        string
+		config      *client.OrgClusterConfig
+		saName      string
+		keyFilePath string
+	}{
+		{
+			name:        "nil config",
+			config:      nil,
+			saName:      "test-sa",
+			keyFilePath: "/var/run/secrets/cloudprovider/serviceaccount.json",
+		},
+		{
+			name:        "empty key file path",
+			config:      validConfig,
+			saName:      "test-sa",
+			keyFilePath: "",
+		},
+		{
+			name:        "whitespace key file path",
+			config:      validConfig,
+			saName:      "test-sa",
+			keyFilePath: "   ",
+		},
+		{
+			name: "invalid base64 caData",
+			config: &client.OrgClusterConfig{
+				OrgClusterURL: "https://server-url",
+				CAData:        "!!!not-base64!!!",
+			},
+			saName:      "test-sa",
+			keyFilePath: "/var/run/secrets/cloudprovider/serviceaccount.json",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Raw(tc.config, tc.saName, tc.keyFilePath); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
 	}
 }

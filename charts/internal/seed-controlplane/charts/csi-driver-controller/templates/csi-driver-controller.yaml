@@ -31,6 +31,9 @@ spec:
     metadata:
       annotations:
         checksum/secret-infra-cluster-kubeconfig: {{ include (print $.Template.BasePath "/infra-cluster-kubeconfig.yaml") . | sha256sum }}
+{{- if $.Values.podAnnotations }}
+{{ toYaml $.Values.podAnnotations | indent 8 }}
+{{- end }}
       labels:
         app: kubevirt-csi-driver
         role: controller
@@ -87,6 +90,9 @@ spec:
               mountPath: /var/lib/csi/sockets/pluginproxy/
             - mountPath: /var/run/secrets/infra-cluster-kubeconfig
               name: infra-cluster-kubeconfig
+            - mountPath: /var/run/secrets/cloudprovider
+              name: cloudprovider
+              readOnly: true
             - mountPath: /var/run/secrets/gardener.cloud/shoot/generic-kubeconfig
               name: kubeconfig-csi-driver
               readOnly: true
@@ -221,6 +227,12 @@ spec:
       - name: infra-cluster-kubeconfig
         secret:
           secretName: infra-cluster-kubeconfig
+      - name: cloudprovider
+        secret:
+          secretName: cloudprovider
+          items:
+            - key: serviceaccount.json
+              path: serviceaccount.json
       - name: kubeconfig-csi-attacher
         projected:
           defaultMode: 420
