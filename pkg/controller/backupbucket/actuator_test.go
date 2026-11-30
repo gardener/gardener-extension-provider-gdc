@@ -376,6 +376,17 @@ func TestActuator_ZonalBucket_Reconcile(t *testing.T) {
 						}
 					}
 				}
+				// Verify backup_secret.json contains only the expected S3 configuration and excludes org API credentials.
+				var gotBackupSecretJSON, wantBackupSecretJSON map[string]interface{}
+				if err := json.Unmarshal(secret.Data[gdcconstants.BackupSecretJSONField], &gotBackupSecretJSON); err != nil {
+					t.Fatalf("failed to unmarshal actual %s: %v", gdcconstants.BackupSecretJSONField, err)
+				}
+				if err := json.Unmarshal(expectedSecretData[gdcconstants.BackupSecretJSONField], &wantBackupSecretJSON); err != nil {
+					t.Fatalf("failed to unmarshal expected %s: %v", gdcconstants.BackupSecretJSONField, err)
+				}
+				if diff := cmp.Diff(wantBackupSecretJSON, gotBackupSecretJSON); diff != "" {
+					t.Errorf("unexpected %s content (-want +got):\n%s", gdcconstants.BackupSecretJSONField, diff)
+				}
 				// Also check that there are no extra keys in the secret
 				if len(secret.Data) != len(expectedSecretData) { // +1 for backup_secret.json
 					t.Errorf("secret.Data has an unexpected number of keys. got %d, want %d", len(secret.Data), len(expectedSecretData))
@@ -685,6 +696,17 @@ func TestActuator_DualZoneBucket_Reconcile(t *testing.T) {
 							t.Errorf("unexpected data for flat key %q (-want +got):\n%s", key, diff)
 						}
 					}
+				}
+				// Verify backup_secret.json contains only the expected S3 configuration and excludes org API credentials.
+				var gotBackupSecretJSON, wantBackupSecretJSON map[string]interface{}
+				if err := json.Unmarshal(secret.Data[gdcconstants.BackupSecretJSONField], &gotBackupSecretJSON); err != nil {
+					t.Fatalf("failed to unmarshal actual %s: %v", gdcconstants.BackupSecretJSONField, err)
+				}
+				if err := json.Unmarshal(expectedSecretData[gdcconstants.BackupSecretJSONField], &wantBackupSecretJSON); err != nil {
+					t.Fatalf("failed to unmarshal expected %s: %v", gdcconstants.BackupSecretJSONField, err)
+				}
+				if diff := cmp.Diff(wantBackupSecretJSON, gotBackupSecretJSON); diff != "" {
+					t.Errorf("unexpected %s content (-want +got):\n%s", gdcconstants.BackupSecretJSONField, diff)
 				}
 				// Also check that there are no extra keys in the secret
 				if len(secret.Data) != len(expectedSecretData) { // +1 for backup_secret.json

@@ -26,8 +26,10 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -455,6 +457,174 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 			expectErr:           true,
 			expectedErrContains: "failed to find matching secret to read bucket access keys for service account",
 		},
+		{
+			name:           "should prefer RBAC-anchored shared namespace secret over project namespace secret",
+			initialObjects: []client.Object{projectNamespaceSecret, objectStoreNamespaceSecret},
+			// Both secrets exist and the shared-namespace secret is RBAC-accessible; shared namespace must win.
+			accessibleSecrets: []string{objectStoreNamespaceSecret.Name},
+			expectedKeys: &AccessKeys{
+				AccessKeyID: []byte(testAccessKeyID),
+				AccessKey:   []byte(testSecretAccessKey),
+			},
+			expectErr: false,
+		},
+		{
+			name: "should fail when multiple matching secrets exist in project namespace (blocks shadowing)",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Name = objectv1.AccessKeySecretNamePrefix + "00attacker"
+					s.Data = map[string][]byte{
+						accessKeyIDKey: []byte("attackerAccessKeyID"),
+						accessKeyKey:   []byte("attackerSecretAccessKey"),
+					}
+					return s
+				}(),
+				projectNamespaceSecret,
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "multiple matching access key secrets",
+		},
+		{
+			name: "should fail when multiple matching secrets exist in shared namespace",
+			initialObjects: []client.Object{
+				objectStoreNamespaceSecret,
+				func() *corev1.Secret {
+					s := objectStoreNamespaceSecret.DeepCopy()
+					s.Name = objectv1.AccessKeySecretNamePrefix + "zonal-789"
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{objectStoreNamespaceSecret.Name, objectv1.AccessKeySecretNamePrefix + "zonal-789"},
+			expectErr:           true,
+			expectedErrContains: "multiple matching access key secrets",
+		},
+		{
+			name:              "should deduplicate repeated secret names from SelfSubjectRulesReview",
+			initialObjects:    []client.Object{objectStoreNamespaceSecret},
+			accessibleSecrets: []string{objectStoreNamespaceSecret.Name, objectStoreNamespaceSecret.Name},
+			expectedKeys: &AccessKeys{
+				AccessKeyID: []byte(testAccessKeyID),
+				AccessKey:   []byte(testSecretAccessKey),
+			},
+			expectErr: false,
+		},
+		{
+			name: "should accept single project secret regardless of storage class label format",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Name = objectv1.AccessKeySecretNamePrefix + "std-sa-123"
+					s.Labels[objectv1.StorageClassLabel] = "std"
+					return s
+				}(),
+			},
+			accessibleSecrets: []string{},
+			expectedKeys: &AccessKeys{
+				AccessKeyID: []byte("globalAccessKeyID"),
+				AccessKey:   []byte("globalSecretAccessKey"),
+			},
+			expectErr: false,
+		},
+		{
+			name: "should fail closed when multiple secrets with distinct storage class labels match in project namespace",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Name = objectv1.AccessKeySecretNamePrefix + "nl-sa-999"
+					s.Labels[objectv1.StorageClassLabel] = string(objectv1.Nearline)
+					return s
+				}(),
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Name = objectv1.AccessKeySecretNamePrefix + "std-sa-123"
+					s.Labels[objectv1.StorageClassLabel] = string(objectv1.Standard)
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{},
+			expectedKeys:        nil,
+			expectErr:           true,
+			expectedErrContains: "storage-class=Nearline",
+		},
+		{
+			name: "should fail closed when multiple secrets with distinct storage class labels match in shared namespace",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := objectStoreNamespaceSecret.DeepCopy()
+					s.Name = objectv1.AccessKeySecretNamePrefix + "nl-user-999"
+					s.Labels[objectv1.StorageClassLabel] = string(objectv1.Nearline)
+					return s
+				}(),
+				func() *corev1.Secret {
+					s := objectStoreNamespaceSecret.DeepCopy()
+					s.Name = objectv1.AccessKeySecretNamePrefix + "std-user-456"
+					s.Labels[objectv1.StorageClassLabel] = string(objectv1.Standard)
+					return s
+				}(),
+			},
+			accessibleSecrets: []string{
+				objectv1.AccessKeySecretNamePrefix + "nl-user-999",
+				objectv1.AccessKeySecretNamePrefix + "std-user-456",
+			},
+			expectedKeys:        nil,
+			expectErr:           true,
+			expectedErrContains: "storage-class=Standard",
+		},
+		{
+			name: "should return error if access key id is empty",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Data[accessKeyIDKey] = []byte{}
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "value is empty",
+		},
+		{
+			name: "should return error if secret access key is empty",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Data[accessKeyKey] = []byte{}
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "value is empty",
+		},
+		{
+			name: "should return error if secret has unexpected type",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Type = corev1.SecretTypeTLS
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "unexpected type",
+		},
+		{
+			name: "should not fall back to project namespace when matched shared secret is malformed",
+			initialObjects: []client.Object{
+				projectNamespaceSecret,
+				func() *corev1.Secret {
+					s := objectStoreNamespaceSecret.DeepCopy()
+					delete(s.Data, accessKeyKey)
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{objectStoreNamespaceSecret.Name},
+			expectErr:           true,
+			expectedErrContains: "failed to get data from (secret/key)=(\"object-storage-key-zonal-456\"/\"secret-access-key\")",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -466,6 +636,7 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 			if tc.expectErr {
 				if err == nil {
 					t.Errorf("GetAccessKeyAndKeyID() expected error, but got none")
+					return
 				}
 				if !strings.Contains(err.Error(), tc.expectedErrContains) {
 					t.Errorf("Expected the error message to contain\n \"%s\" \n\nbut got \"%s\"", tc.expectedErrContains, err.Error())
@@ -480,6 +651,55 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("should fall back to project namespace when SelfSubjectRulesReview is forbidden", func(t *testing.T) {
+		scheme := getRuntimeScheme()
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(projectNamespaceSecret).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*authorizationv1.SelfSubjectRulesReview); ok {
+						return apierrors.NewForbidden(schema.GroupResource{Group: "authorization.k8s.io", Resource: "selfsubjectrulesreviews"}, obj.GetName(), fmt.Errorf("denied"))
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		keys, err := GetAccessKeyAndKeyID(context.Background(), fakeClient, serviceAccount, "https://dummy.url")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := &AccessKeys{
+			AccessKeyID: []byte("globalAccessKeyID"),
+			AccessKey:   []byte("globalSecretAccessKey"),
+		}
+		if diff := cmp.Diff(want, keys); diff != "" {
+			t.Errorf("GetAccessKeyAndKeyID() returned diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("should fail closed on unexpected SelfSubjectRulesReview API error", func(t *testing.T) {
+		scheme := getRuntimeScheme()
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(projectNamespaceSecret).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*authorizationv1.SelfSubjectRulesReview); ok {
+						return apierrors.NewInternalError(fmt.Errorf("apiserver unavailable"))
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		_, err := GetAccessKeyAndKeyID(context.Background(), fakeClient, serviceAccount, "https://dummy.url")
+		if err == nil || !strings.Contains(err.Error(), "apiserver unavailable") {
+			t.Fatalf("expected internal SSR error, got %v", err)
+		}
+	})
 }
 
 func TestIsDualZoneBucketFlow(t *testing.T) {
@@ -565,6 +785,140 @@ func TestIsDualZoneBucketFlow(t *testing.T) {
 			expectedIsDualZone: false,
 			expectErr:          true,
 			expectErrContains:  "failed to decode BackupBucketConfig",
+		},
+		{
+			name: "should reject dual-zone URL with global-api only in path",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.example/global-api",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'global-api'",
+		},
+		{
+			name: "should reject dual-zone URL with global-api only in query",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.example/?endpoint=global-api",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'global-api'",
+		},
+		{
+			name: "should reject dual-zone URL with global-api in userinfo",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://global-api@attacker.example",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must be a valid https URL",
+		},
+		{
+			name: "should reject dual-zone URL where global-api is only a label prefix",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://global-api-attacker.example",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'global-api'",
+		},
+		{
+			name: "should reject dual-zone URL where global-api is not the leftmost label",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.global-api.example",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'global-api'",
+		},
+		{
+			name: "should reject dual-zone URL using http scheme",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "http://global-api.org.example",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must be a valid https URL",
+		},
+		{
+			name: "should reject zonal URL with management-kube only in path",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.example/management-kube",
+			},
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'management-kube'",
+		},
+		{
+			name: "should reject zonal URL with management-kube only in query",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.example/?q=management-kube",
+			},
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'management-kube'",
+		},
+		{
+			name: "should reject zonal URL where management-kube is only a label prefix",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://management-kube-attacker.example",
+			},
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'management-kube'",
+		},
+		{
+			name: "should reject zonal URL using http scheme",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "http://management-kube.apiserver.org.example",
+			},
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must be a valid https URL",
+		},
+		{
+			name: "should accept dual-zone URL with explicit port",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://global-api.org.example:443",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: true,
+			expectErr:          false,
+		},
+		{
+			name: "should accept zonal URL with explicit port",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://management-kube.apiserver.org.example:6443",
+			},
+			expectedIsDualZone: false,
+			expectErr:          false,
+		},
+		{
+			name:               "should reject nil gdchConfig",
+			gdchConfig:         nil,
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "gdch-config is nil",
 		},
 	}
 

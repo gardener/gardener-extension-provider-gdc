@@ -15,8 +15,10 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -106,7 +108,46 @@ func validateBucketStatus(conditions []metav1.Condition, endpoint string, fqn st
 	return nil
 }
 
+func formatSecretNames(secrets []*corev1.Secret) string {
+	names := make([]string, len(secrets))
+	for i, s := range secrets {
+		if sc := s.Labels[objectv1.StorageClassLabel]; sc != "" {
+			names[i] = fmt.Sprintf("%s(storage-class=%s)", s.Name, sc)
+		} else {
+			names[i] = s.Name
+		}
+	}
+	slices.Sort(names)
+	return strings.Join(names, ", ")
+}
+
+func extractAndValidateAccessKeys(secret *corev1.Secret) (*AccessKeys, error) {
+	if secret.Type != "" && secret.Type != corev1.SecretTypeOpaque {
+		return nil, fmt.Errorf("access key secret %q has unexpected type %q (expected %q)", secret.Name, secret.Type, corev1.SecretTypeOpaque)
+	}
+	accessKeyID, ok := secret.Data[accessKeyIDKey]
+	if !ok {
+		return nil, fmt.Errorf("failed to get data from (secret/key)=(%q/%q)", secret.Name, accessKeyIDKey)
+	}
+	if len(accessKeyID) == 0 {
+		return nil, fmt.Errorf("failed to get data from (secret/key)=(%q/%q): value is empty", secret.Name, accessKeyIDKey)
+	}
+	accessKey, ok := secret.Data[accessKeyKey]
+	if !ok {
+		return nil, fmt.Errorf("failed to get data from (secret/key)=(%q/%q)", secret.Name, accessKeyKey)
+	}
+	if len(accessKey) == 0 {
+		return nil, fmt.Errorf("failed to get data from (secret/key)=(%q/%q): value is empty", secret.Name, accessKeyKey)
+	}
+	return &AccessKeys{
+		AccessKeyID: bytes.Clone(accessKeyID),
+		AccessKey:   bytes.Clone(accessKey),
+	}, nil
+}
+
 // getAccessKeysFromProjectNamespace retrieves object storage access key pairs from the project namespace.
+// It fails closed if more than one matching secret is found so that an attacker-created secret
+// cannot shadow the legitimate key by sorting ahead in list order.
 func getAccessKeysFromProjectNamespace(ctx context.Context, orgClient client.Client, serviceAccount *auth.ServiceAccount) (*AccessKeys, error) {
 	secretList := &corev1.SecretList{}
 	selector := client.MatchingLabels{
@@ -117,8 +158,10 @@ func getAccessKeysFromProjectNamespace(ctx context.Context, orgClient client.Cli
 	}
 
 	serviceAccountName := serviceAccount.Name
+	var matches []*corev1.Secret
 
-	for _, secret := range secretList.Items {
+	for i := range secretList.Items {
+		secret := &secretList.Items[i]
 		if !strings.HasPrefix(secret.Name, objectv1.AccessKeySecretNamePrefix) {
 			continue
 		}
@@ -133,25 +176,30 @@ func getAccessKeysFromProjectNamespace(ctx context.Context, orgClient client.Cli
 			continue
 		}
 
-		accessKeyID, ok := secret.Data[accessKeyIDKey]
-		if !ok {
-			return nil, fmt.Errorf("failed to get data from (secret/key)=(%q/%q)", secret.Name, accessKeyIDKey)
-		}
-		accessKey, ok := secret.Data[accessKeyKey]
-		if !ok {
-			return nil, fmt.Errorf("failed to get data from (secret/key)=(%q/%q)", secret.Name, accessKeyKey)
-		}
-
-		klog.Infof("Successfully matched secret %q and retrieved access keys from project namespace %q for service account %q", secret.Name, serviceAccount.Project, serviceAccount.Name)
-		return &AccessKeys{
-			AccessKeyID: accessKeyID,
-			AccessKey:   accessKey,
-		}, nil
+		matches = append(matches, secret)
 	}
-	return nil, nil
+
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("multiple matching access key secrets (%s) found for service account %q in project namespace %q", formatSecretNames(matches), serviceAccount.Name, serviceAccount.Project)
+	}
+
+	matched := matches[0]
+	keys, err := extractAndValidateAccessKeys(matched)
+	if err != nil {
+		return nil, err
+	}
+	if len(matched.OwnerReferences) == 0 {
+		klog.Warningf("Access key secret %q in project namespace %q for service account %q has no ownerReferences", matched.Name, serviceAccount.Project, serviceAccount.Name)
+	}
+
+	klog.Infof("Successfully matched secret %q and retrieved access keys from project namespace %q for service account %q", matched.Name, serviceAccount.Project, serviceAccount.Name)
+	return keys, nil
 }
 
-// getAccessibleSecretNamesFromAccessKeysNamespace retrieves a list of secret names from the object-storage-access-keys namespace that are accessible by the service account.
+// getAccessibleSecretNamesFromAccessKeysNamespace retrieves a deduplicated list of secret names from the object-storage-access-keys namespace that are accessible by the service account.
 // This function is designed for both zonal and global Kubernetes clusters if service account is created as kind: user. It uses SelfSubjectRulesReview to fetch the secret name.
 func getAccessibleSecretNamesFromAccessKeysNamespace(ctx context.Context, orgClient client.Client, serviceAccount *auth.ServiceAccount) ([]string, error) {
 	ssr := &authorizationv1.SelfSubjectRulesReview{
@@ -169,6 +217,7 @@ func getAccessibleSecretNamesFromAccessKeysNamespace(ctx context.Context, orgCli
 		}
 	}
 
+	seen := make(map[string]struct{})
 	var accessibleSecretNames []string
 	// Iterate through the resource rules from the SelfSubjectRulesReview (SSR) to determine
 	// which specific Secret resources the service account has `get` access to.
@@ -178,16 +227,34 @@ func getAccessibleSecretNamesFromAccessKeysNamespace(ctx context.Context, orgCli
 		canGet := slices.Contains(rule.Verbs, "get") || slices.Contains(rule.Verbs, "*")
 
 		if isCoreAPIGroup && isSecretsResource && canGet {
-			accessibleSecretNames = append(accessibleSecretNames, rule.ResourceNames...)
+			for _, name := range rule.ResourceNames {
+				if _, exists := seen[name]; exists {
+					continue
+				}
+				seen[name] = struct{}{}
+				accessibleSecretNames = append(accessibleSecretNames, name)
+			}
 		}
 	}
 	return accessibleSecretNames, nil
 }
 
 // GetAccessKeyAndKeyID retrieves object storage access key pairs.
+// It prefers the RBAC-anchored shared-namespace lookup (SelfSubjectRulesReview in
+// object-storage-access-keys) so that forgeable metadata in the project namespace cannot
+// preempt it, and falls back to the project namespace only when no matching accessible
+// secret exists in the shared namespace.
 func GetAccessKeyAndKeyID(ctx context.Context, orgClient client.Client, serviceAccount *auth.ServiceAccount, orgClusterURL string) (*AccessKeys, error) {
-	// First, try to discover accessible secrets from the project namespace (for service account created based on kind:ServiceAccount for both zonal and global clusters).
-	keys, err := getAccessKeysFromProjectNamespace(ctx, orgClient, serviceAccount)
+	keys, sharedNotFoundReason, err := getAccessKeysFromSharedNamespace(ctx, orgClient, serviceAccount)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get access keys from shared namespace: %w", err)
+	}
+	if keys != nil {
+		return keys, nil
+	}
+
+	klog.Infof("Access keys not found in shared namespace %q for service account %q on OrgCluster %q (%s). Falling back to project namespace %q", ObjectStorageAccessKeyNamespace, serviceAccount.Name, orgClusterURL, sharedNotFoundReason, serviceAccount.Project)
+	keys, err = getAccessKeysFromProjectNamespace(ctx, orgClient, serviceAccount)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get access keys from project namespace: %w", err)
 	}
@@ -195,22 +262,28 @@ func GetAccessKeyAndKeyID(ctx context.Context, orgClient client.Client, serviceA
 		return keys, nil
 	}
 
-	klog.Infof("Access keys not found in project namespace %q for service account %q on OrgCluster %q. Falling back to find the secret in shared namespace %q that matches canonical service account", serviceAccount.Project, serviceAccount.Name, orgClusterURL, ObjectStorageAccessKeyNamespace)
-	return getAccessKeysFromSharedNamespace(ctx, orgClient, serviceAccount)
+	return nil, fmt.Errorf("failed to find access keys for service account %q in project namespace %q or shared namespace %q: %s", serviceAccount.Name, serviceAccount.Project, ObjectStorageAccessKeyNamespace, sharedNotFoundReason)
 }
 
 // getAccessKeysFromSharedNamespace retrieves object storage access key pairs from the shared namespace.
-func getAccessKeysFromSharedNamespace(ctx context.Context, orgClient client.Client, serviceAccount *auth.ServiceAccount) (*AccessKeys, error) {
+// It returns (nil, reason, nil) when no matching accessible secret is found so callers can fall back
+// to the project namespace, and returns a non-nil error on API failures, ambiguity, or malformed secrets.
+func getAccessKeysFromSharedNamespace(ctx context.Context, orgClient client.Client, serviceAccount *auth.ServiceAccount) (*AccessKeys, string, error) {
 	accessibleSecretNames, err := getAccessibleSecretNamesFromAccessKeysNamespace(ctx, orgClient, serviceAccount)
 	if err != nil {
-		return nil, fmt.Errorf("failed to perform self subject rules review: %w", err)
+		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+			klog.Warningf("SelfSubjectRulesReview unavailable in namespace %q for service account %q: %v", ObjectStorageAccessKeyNamespace, serviceAccount.Name, err)
+			return nil, fmt.Sprintf("unable to review secret permissions in namespace %q: %v", ObjectStorageAccessKeyNamespace, err), nil //nolint:nilerr // fall back to project namespace when SSR is forbidden or unavailable
+		}
+		return nil, "", fmt.Errorf("failed to perform self subject rules review: %w", err)
 	}
 
 	if len(accessibleSecretNames) == 0 {
-		return nil, fmt.Errorf("service account %q has no 'get' permissions on any secrets in namespace %q", serviceAccount.Name, ObjectStorageAccessKeyNamespace)
+		return nil, fmt.Sprintf("service account %q has no 'get' permissions on any secrets in namespace %q", serviceAccount.Name, ObjectStorageAccessKeyNamespace), nil
 	}
 
 	expectedServiceAccount := fmt.Sprintf("system:serviceaccount:%s:%s", serviceAccount.Project, serviceAccount.Name)
+	var matches []*corev1.Secret
 	for _, secretName := range accessibleSecretNames {
 		if !strings.HasPrefix(secretName, objectv1.AccessKeySecretNamePrefix) {
 			continue
@@ -219,7 +292,7 @@ func getAccessKeysFromSharedNamespace(ctx context.Context, orgClient client.Clie
 		objectStorageKey := &corev1.Secret{}
 		secretObject := client.ObjectKey{Namespace: ObjectStorageAccessKeyNamespace, Name: secretName}
 		if err := orgClient.Get(ctx, secretObject, objectStorageKey); err != nil {
-			return nil, fmt.Errorf("failed to get secret object %v: %w", secretObject, err)
+			return nil, "", fmt.Errorf("failed to get secret object %v: %w", secretObject, err)
 		}
 
 		labelValue, ok := objectStorageKey.Labels[objectv1.SubjectTypeLabel]
@@ -228,30 +301,27 @@ func getAccessKeysFromSharedNamespace(ctx context.Context, orgClient client.Clie
 		}
 
 		svcAccount, ok := objectStorageKey.Annotations[objectv1.SubjectAnnotation]
-		if !ok {
-			continue
-		}
-		if svcAccount != expectedServiceAccount {
+		if !ok || svcAccount != expectedServiceAccount {
 			continue
 		}
 
-		accessKeyID, ok := objectStorageKey.Data[accessKeyIDKey]
-		if !ok {
-			return nil, fmt.Errorf("failed to get data from (secret/key)=(%q/%q)", objectStorageKey.Name, accessKeyIDKey)
-		}
-		accessKey, ok := objectStorageKey.Data[accessKeyKey]
-		if !ok {
-			return nil, fmt.Errorf("failed to get data from (secret/key)=(%q/%q)", objectStorageKey.Name, accessKeyKey)
-		}
-
-		klog.Infof("Successfully matched secret %q and retrieved access keys for service account %q in namespace %q", secretName, expectedServiceAccount, ObjectStorageAccessKeyNamespace)
-		return &AccessKeys{
-			AccessKeyID: accessKeyID,
-			AccessKey:   accessKey,
-		}, nil
+		matches = append(matches, objectStorageKey)
 	}
 
-	return nil, fmt.Errorf("failed to find matching secret to read bucket access keys for service account %q in namespace %q", expectedServiceAccount, ObjectStorageAccessKeyNamespace)
+	if len(matches) == 0 {
+		return nil, fmt.Sprintf("failed to find matching secret to read bucket access keys for service account %q in namespace %q", expectedServiceAccount, ObjectStorageAccessKeyNamespace), nil
+	}
+	if len(matches) > 1 {
+		return nil, "", fmt.Errorf("multiple matching access key secrets (%s) found for service account %q in namespace %q", formatSecretNames(matches), expectedServiceAccount, ObjectStorageAccessKeyNamespace)
+	}
+
+	keys, err := extractAndValidateAccessKeys(matches[0])
+	if err != nil {
+		return nil, "", err
+	}
+
+	klog.Infof("Successfully matched secret %q and retrieved access keys for service account %q in namespace %q", matches[0].Name, expectedServiceAccount, ObjectStorageAccessKeyNamespace)
+	return keys, "", nil
 }
 
 // IsDualZoneBucketFlow determines if the configuration corresponds to a dual-zone backup bucket flow.
@@ -280,20 +350,42 @@ func IsDualZoneBucketFlow(decoder runtime.Decoder, bucketName string, gdchConfig
 	return isDualZone, nil
 }
 
-// validateOrgClusterURL validation of the gdchConfig.OrgClusterURL.
+// validateOrgClusterURL validates gdchConfig.OrgClusterURL using a parsed HTTPS URL
+// and verifies that its leftmost DNS host label matches the required endpoint prefix.
 func validateOrgClusterURL(gdchConfig *gdcclient.OrgClusterConfig, bucketName string, isDualZone bool) error {
+	expectedPrefix := zonalEndpointPrefix
+	bucketType := "zonal"
 	if isDualZone {
-		// Dual-zone buckets must use the 'global-api' endpoint.
-		if !strings.Contains(gdchConfig.OrgClusterURL, globalEndpointPrefix) {
-			return fmt.Errorf("invalid gdch-config for dual-zone bucket %s: orgClusterURL=%s must use '%s'", bucketName, gdchConfig.OrgClusterURL, globalEndpointPrefix)
-		}
-	} else {
-		// Zonal buckets must use the 'management-kube' endpoint.
-		if !strings.Contains(gdchConfig.OrgClusterURL, zonalEndpointPrefix) {
-			return fmt.Errorf("invalid gdch-config for zonal bucket %s: orgClusterURL=%s must use '%s'", bucketName, gdchConfig.OrgClusterURL, zonalEndpointPrefix)
-		}
+		expectedPrefix = globalEndpointPrefix
+		bucketType = "dual-zone"
+	}
+
+	if gdchConfig == nil {
+		return fmt.Errorf("invalid gdch-config for %s bucket %s: gdch-config is nil", bucketType, bucketName)
+	}
+
+	parsedURL, err := url.Parse(gdchConfig.OrgClusterURL)
+	if err != nil || !strings.EqualFold(parsedURL.Scheme, "https") || parsedURL.User != nil {
+		return fmt.Errorf("invalid gdch-config for %s bucket %s: orgClusterURL=%s must be a valid https URL and use '%s'", bucketType, bucketName, gdchConfig.OrgClusterURL, expectedPrefix)
+	}
+
+	host := strings.ToLower(parsedURL.Hostname())
+	if host == "" || !matchesEndpointHostLabel(host, expectedPrefix) {
+		return fmt.Errorf("invalid gdch-config for %s bucket %s: orgClusterURL=%s must use '%s'", bucketType, bucketName, gdchConfig.OrgClusterURL, expectedPrefix)
 	}
 	return nil
+}
+
+// matchesEndpointHostLabel reports whether host starts with expectedLabel as an exact DNS label.
+func matchesEndpointHostLabel(host, expectedLabel string) bool {
+	if strings.Contains(host, "..") {
+		return false
+	}
+	firstLabel, rest, hasDot := strings.Cut(host, ".")
+	if firstLabel != expectedLabel {
+		return false
+	}
+	return !hasDot || strings.TrimSuffix(rest, ".") != ""
 }
 
 // HasNativeExpiredObjectDeleteMarker returns true when the bucket's LifecyclePolicy is enabled
