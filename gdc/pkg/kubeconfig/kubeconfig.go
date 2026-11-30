@@ -16,21 +16,30 @@ package kubeconfig
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
+	"strings"
 
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/clientcmd/api"
 
-	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
 )
 
-// Raw returns a kubeconfig string of a service account against an org cluster of GDCH.
+// Raw returns a kubeconfig string for a service account against an org cluster of GDCH.
+// The exec credential plugin reads the service account key JSON from keyFilePath via --key-file
+// so private key material is never embedded in the kubeconfig or passed on the command line.
 func Raw(
 	config *client.OrgClusterConfig,
-	serviceAccount *auth.ServiceAccount,
+	serviceAccountName string,
+	keyFilePath string,
 ) (string, error) {
+	if config == nil {
+		return "", fmt.Errorf("org cluster config must not be nil")
+	}
+	if strings.TrimSpace(keyFilePath) == "" {
+		return "", fmt.Errorf("key file path must not be empty")
+	}
+
 	cluster := api.NewCluster()
 	cluster.Server = config.OrgClusterURL
 	var err error
@@ -39,26 +48,19 @@ func Raw(
 		return "", fmt.Errorf("failed to decode caData: %w", err)
 	}
 
-	serviceAccountName := serviceAccount.Name
 	clusterName := "cluster-name"
 	context := api.NewContext()
 	context.Cluster = clusterName
 	context.AuthInfo = serviceAccountName
 	contextName := fmt.Sprintf("%s@%s", serviceAccountName, clusterName)
 
-	serviceAccountJson, err := json.Marshal(serviceAccount) // #nosec G117 -- intentional serialization of service account credentials for kubeconfig exec plugin
-	if err != nil {
-		return "", fmt.Errorf("failed to decode serviceAccount: %w", err)
-	}
-
-	encodedprivateKey := base64.StdEncoding.EncodeToString(serviceAccountJson)
 	authInfo := api.NewAuthInfo()
 	authInfo.Exec = &api.ExecConfig{
 		APIVersion: "client.authentication.k8s.io/v1beta1",
 		Command:    "/gdch-sa-auth-plugin",
 		Args: []string{
 			fmt.Sprintf("--audience=%s", config.OrgClusterURL),
-			fmt.Sprintf("--key-string=%s", encodedprivateKey),
+			fmt.Sprintf("--key-file=%s", keyFilePath),
 			fmt.Sprintf("--ca-cert=%s", config.CAData),
 		},
 	}
@@ -66,7 +68,7 @@ func Raw(
 	kubeconfig := api.NewConfig()
 	kubeconfig.Clusters[clusterName] = cluster
 	kubeconfig.Contexts[contextName] = context
-	kubeconfig.AuthInfos[serviceAccount.Name] = authInfo
+	kubeconfig.AuthInfos[serviceAccountName] = authInfo
 	kubeconfig.CurrentContext = contextName
 	kubeconfigBytes, err := clientcmd.Write(*kubeconfig)
 	if err != nil {

@@ -13,11 +13,16 @@
 # limitations under the License.
 
 {{- $hasMultiZoneSupport := .Values.zones }}
+{{- $kcSecretName := include "csi-driver-controller.infraClusterKubeconfigSecretName" . }}
+{{- $saSecretName := include "csi-driver-controller.infraClusterServiceAccountSecretName" . }}
 kind: Deployment
 apiVersion: apps/v1
 metadata:
   name: kubevirt-csi-controller
   namespace: {{ $.Release.Namespace }}
+  annotations:
+    reference.resources.gardener.cloud/secret-{{ $kcSecretName | sha256sum | trunc 8 }}: {{ $kcSecretName | quote }}
+    reference.resources.gardener.cloud/secret-{{ $saSecretName | sha256sum | trunc 8 }}: {{ $saSecretName | quote }}
   labels:
     app: kubevirt-csi-driver
     role: controller
@@ -30,7 +35,8 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/secret-infra-cluster-kubeconfig: {{ include (print $.Template.BasePath "/infra-cluster-kubeconfig.yaml") . | sha256sum }}
+        reference.resources.gardener.cloud/secret-{{ $kcSecretName | sha256sum | trunc 8 }}: {{ $kcSecretName | quote }}
+        reference.resources.gardener.cloud/secret-{{ $saSecretName | sha256sum | trunc 8 }}: {{ $saSecretName | quote }}
       labels:
         app: kubevirt-csi-driver
         role: controller
@@ -87,6 +93,9 @@ spec:
               mountPath: /var/lib/csi/sockets/pluginproxy/
             - mountPath: /var/run/secrets/infra-cluster-kubeconfig
               name: infra-cluster-kubeconfig
+            - mountPath: /var/run/secrets/infra-cluster-serviceaccount
+              name: infra-cluster-serviceaccount
+              readOnly: true
             - mountPath: /var/run/secrets/gardener.cloud/shoot/generic-kubeconfig
               name: kubeconfig-csi-driver
               readOnly: true
@@ -220,7 +229,11 @@ spec:
           name: kvcsi-annotations-allowlist
       - name: infra-cluster-kubeconfig
         secret:
-          secretName: infra-cluster-kubeconfig
+          secretName: {{ $kcSecretName }}
+      - name: infra-cluster-serviceaccount
+        secret:
+          secretName: {{ $saSecretName }}
+          defaultMode: 292
       - name: kubeconfig-csi-attacher
         projected:
           defaultMode: 420

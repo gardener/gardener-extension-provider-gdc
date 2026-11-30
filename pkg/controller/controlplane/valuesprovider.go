@@ -16,6 +16,7 @@ package controlplane
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 
@@ -25,6 +26,7 @@ import (
 	gardencorev1beta1helper "github.com/gardener/gardener/pkg/api/core/v1beta1/helper"
 	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
+	"github.com/gardener/gardener/pkg/resourcemanager/controller/garbagecollector/references"
 	"github.com/gardener/gardener/pkg/utils/chart"
 	gutil "github.com/gardener/gardener/pkg/utils/gardener"
 	kutil "github.com/gardener/gardener/pkg/utils/kubernetes"
@@ -35,6 +37,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/utils/ptr"
@@ -44,6 +47,7 @@ import (
 	"github.com/gardener/gardener-extension-provider-gdc/charts"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
+	gdcconstants "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/constants"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/kubeconfig"
 	apisgdc "github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/cloudprofile"
@@ -52,11 +56,14 @@ import (
 )
 
 const (
-	caNameControlPlane                   = "ca-" + gdc.ProviderName + "-controlplane"
-	cloudControllerManagerDeploymentName = "cloud-controller-manager"
-	cloudControllerManagerServerName     = "cloud-controller-manager-server"
-	csiSnapshotValidationServerName      = gdc.CSISnapshotValidationName + "-server"
-	topologyKey                          = "topology.kubernetes.io/zone"
+	caNameControlPlane                     = "ca-" + gdc.ProviderName + "-controlplane"
+	cloudControllerManagerDeploymentName   = "cloud-controller-manager"
+	cloudControllerManagerServerName       = "cloud-controller-manager-server"
+	csiControllerDeploymentName            = "kubevirt-csi-controller"
+	csiSnapshotValidationServerName        = gdc.CSISnapshotValidationName + "-server"
+	topologyKey                            = "topology.kubernetes.io/zone"
+	csiServiceAccountKeyFilePath           = "/var/run/secrets/infra-cluster-serviceaccount/" + gdcconstants.ServiceAccountJSONField
+	legacyInfraClusterKubeconfigSecretName = "infra-cluster-kubeconfig" // #nosec G101 -- Kubernetes Secret object name, not a credential
 )
 
 func secretConfigsFunc(namespace string) []extensionssecretsmanager.SecretConfigWithOptions {
@@ -269,7 +276,96 @@ func (vp *valuesProvider) GetControlPlaneChartValues(
 		return nil, fmt.Errorf("could not get service account from secret '%s/%s': %w", cp.Spec.SecretRef.Namespace, cp.Spec.SecretRef.Name, err)
 	}
 
-	return vp.getControlPlaneChartValues(cp, cluster, secretsReader, serviceAccount, checksums, scaledDown)
+	values, err := vp.getControlPlaneChartValues(cp, cluster, secretsReader, serviceAccount, checksums, scaledDown)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := vp.reconcileLegacyInfraClusterKubeconfigSecret(ctx, cp.Namespace); err != nil {
+		return nil, err
+	}
+
+	return values, nil
+}
+
+// reconcileLegacyInfraClusterKubeconfigSecret preserves the legacy unversioned Secret/infra-cluster-kubeconfig
+// across gardener-resource-manager's cleanOldResources step while the CSI controller Deployment or any old Pod
+// still mounts it, and deletes it once migration to the versioned Secret is complete.
+func (vp *valuesProvider) reconcileLegacyInfraClusterKubeconfigSecret(ctx context.Context, namespace string) error {
+	legacySecret := &corev1.Secret{}
+	if err := vp.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: legacyInfraClusterKubeconfigSecretName}, legacySecret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("could not get legacy secret %q in namespace %q: %w", legacyInfraClusterKubeconfigSecretName, namespace, err)
+	}
+
+	podList := &corev1.PodList{}
+	if err := vp.client.List(ctx, podList, client.InNamespace(namespace)); err != nil {
+		return fmt.Errorf("could not list pods in namespace %q: %w", namespace, err)
+	}
+
+	refAnnotationKey := references.AnnotationKey(references.KindSecret, legacyInfraClusterKubeconfigSecretName)
+	var legacyPods []*corev1.Pod
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if volumesReferenceSecret(pod.Spec.Volumes, legacyInfraClusterKubeconfigSecretName) {
+			legacyPods = append(legacyPods, pod)
+		}
+	}
+
+	for _, pod := range legacyPods {
+		if pod.Annotations[refAnnotationKey] == legacyInfraClusterKubeconfigSecretName {
+			continue
+		}
+		orig := pod.DeepCopy()
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
+		pod.Annotations[refAnnotationKey] = legacyInfraClusterKubeconfigSecretName
+		if err := vp.client.Patch(ctx, pod, client.MergeFrom(orig)); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("could not annotate pod %q with legacy secret reference: %w", client.ObjectKeyFromObject(pod), err)
+		}
+	}
+
+	deployment := &appsv1.Deployment{}
+	deploymentExists := true
+	if err := vp.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: csiControllerDeploymentName}, deployment); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("could not get deployment %q in namespace %q: %w", csiControllerDeploymentName, namespace, err)
+		}
+		deploymentExists = false
+	}
+	deploymentUsesLegacy := deploymentExists && volumesReferenceSecret(deployment.Spec.Template.Spec.Volumes, legacyInfraClusterKubeconfigSecretName)
+
+	if deploymentExists && !deploymentUsesLegacy && len(legacyPods) == 0 {
+		if err := client.IgnoreNotFound(vp.client.Delete(ctx, legacySecret)); err != nil {
+			return fmt.Errorf("could not delete legacy secret %q in namespace %q: %w", legacyInfraClusterKubeconfigSecretName, namespace, err)
+		}
+		return nil
+	}
+
+	if legacySecret.Labels[references.LabelKeyGarbageCollectable] == references.LabelValueGarbageCollectable {
+		return nil
+	}
+	orig := legacySecret.DeepCopy()
+	if legacySecret.Labels == nil {
+		legacySecret.Labels = map[string]string{}
+	}
+	legacySecret.Labels[references.LabelKeyGarbageCollectable] = references.LabelValueGarbageCollectable
+	if err := vp.client.Patch(ctx, legacySecret, client.MergeFrom(orig)); err != nil {
+		return fmt.Errorf("could not label legacy secret %q in namespace %q as garbage-collectable: %w", legacyInfraClusterKubeconfigSecretName, namespace, err)
+	}
+	return nil
+}
+
+func volumesReferenceSecret(volumes []corev1.Volume, secretName string) bool {
+	for _, v := range volumes {
+		if v.Secret != nil && v.Secret.SecretName == secretName {
+			return true
+		}
+	}
+	return false
 }
 
 // GetControlPlaneShootChartValues returns the values for the control plane shoot chart applied by the generic actuator.
@@ -448,13 +544,19 @@ func (vp *valuesProvider) getCSIControllerChartValues(
 		Project:      serviceAccount.Project,
 		TokenURI:     serviceAccount.TokenURI,
 	}
+	// The auth plugin reads the key from a mounted file with exactly these fields.
+	// Other fields of the operator's key never reach the plugin.
+	serviceAccountKey, err := json.Marshal(sa) // #nosec G117 -- intentional serialization of service account credentials for the key file Secret
+	if err != nil {
+		return nil, fmt.Errorf("could not encode service account key: %w", err)
+	}
 
 	generateKubeconfig := func(url string) (string, error) {
 		orgInfraConfig := &gdcclient.OrgClusterConfig{
 			OrgClusterURL: url,
 			CAData:        caData,
 		}
-		return kubeconfig.Raw(orgInfraConfig, sa)
+		return kubeconfig.Raw(orgInfraConfig, sa.Name, csiServiceAccountKeyFilePath)
 	}
 
 	for _, zone := range cloudProfile.OrgConfig.Zones {
@@ -489,10 +591,11 @@ func (vp *valuesProvider) getCSIControllerChartValues(
 				"server": serverSecret.Name,
 			},
 		},
-		"infraClusterkubeconfig": infraClusterKubeconfigs,
-		"topologyKey":            topologyKey,
-		"zones":                  zones,
-		"infraClusterNamespace":  serviceAccount.Project,
+		"infraClusterkubeconfig":     infraClusterKubeconfigs,
+		"infraClusterServiceAccount": string(serviceAccountKey),
+		"topologyKey":                topologyKey,
+		"zones":                      zones,
+		"infraClusterNamespace":      serviceAccount.Project,
 	}, nil
 }
 

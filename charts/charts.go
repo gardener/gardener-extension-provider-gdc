@@ -20,9 +20,9 @@ import (
 	"embed"
 )
 
-// InternalChart embeds the internal charts in embed.FS
+// InternalChart embeds the internal charts in embed.FS (using all: so Helm _helpers.tpl partials are included).
 //
-//go:embed internal
+//go:embed all:internal
 var InternalChart embed.FS
 
 const InternalChartsPath = "internal"

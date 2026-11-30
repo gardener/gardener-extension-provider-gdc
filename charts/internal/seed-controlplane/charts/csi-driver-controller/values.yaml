@@ -15,12 +15,10 @@
 infraClusterLabels: "csi-driver/cluster=tenant"
 topologyKey: "topology.kubernetes.io/zone"
 infraClusterNamespace:
-infraClusterkubeconfig:
-  zone1: infra-kubeconfig-0
-  zone2: infra-kubeconfig-1
-zones:
-  - zone1
-  - zone2
+# Kubeconfig of the infra cluster per zone. No defaults: Helm merges default map entries into the given ones.
+infraClusterkubeconfig: {}
+infraClusterServiceAccount: "{}"
+zones: []
 
 images:
   csi-driver: harbor.org.internal/library/kvcsi/kvcsi-driver-gdch:image-tag
