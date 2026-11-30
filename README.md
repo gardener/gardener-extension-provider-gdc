@@ -13,6 +13,20 @@ This repository contains the following components, located in `cmd/` and `gdc-sa
 *   **Extension Admission (`gardener-extension-admission-gdc`)**: Admission webhook controller validating and mutating GDC Shoot and CloudProfile configurations.
 *   **Service Account Auth Plugin (`gdc-sa-auth-plugin`)**: Executable credential plugin for Kubernetes client authentication with GDC service accounts.
 
+## Image Verification & Digest Pinning
+
+`imagevector/images.yaml` pins every image by SHA256 digest (`<tag>@sha256:<digest>`).
+
+The CSI images default to the GDC system artifact registry (`harbor.org.internal/library/kvcsi/`), at the tags and digests the release pipeline tests. They follow the GDC release, so set the tags and digests of your GDC version through `imageVectorOverwrite`. Pin every override, and the `image.tag` of the `extension-provider` and `extension-admission` charts, by digest (`<tag>@sha256:<digest>` or `sha256:<digest>`) instead of a mutable tag:
+
+```yaml
+imageVectorOverwrite: |
+  images:
+  - name: csi-driver
+    repository: harbor.org.internal/library/kvcsi/kvcsi-driver-gdch
+    tag: "v0.0.0-gke.48@sha256:<64-hex-digest>"
+```
+
 ## Development & Build Workflow
 
 This repository uses a standard Go toolchain and `Makefile` matching upstream Gardener build standards.

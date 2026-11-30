@@ -23,10 +23,10 @@ zones:
   - zone2
 
 images:
-  csi-driver: 10.200.9.2:10443/library/private-cloud-devel/gardener/kubevirt-csi-driver:v1
-  csi-provisioner: 10.200.9.2:10443/library/private-cloud-devel/gardener/origin-csi-external-provisioner:latest
-  csi-attacher: 10.200.9.2:10443/library/private-cloud-devel/gardener/origin-csi-external-attacher:latest
-  csi-liveness-probe: 10.200.9.2:10443/library/private-cloud-devel/gardener/origin-csi-livenessprobe:latest
+  csi-driver: harbor.org.internal/library/kvcsi/kvcsi-driver-gdch:image-tag
+  csi-provisioner: harbor.org.internal/library/kvcsi/csi-provisioner:image-tag
+  csi-attacher: harbor.org.internal/library/kvcsi/csi-attacher:image-tag
+  csi-liveness-probe: harbor.org.internal/library/kvcsi/livenessprobe:image-tag
   csi-snapshotter:
   csi-resizer:
 

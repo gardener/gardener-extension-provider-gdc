@@ -18,8 +18,9 @@ virtualGarden:
   user:
     name: ""
 image:
-  repository: 10.200.9.2:10443/library/private-cloud-devel/gardener-extension-provider-gdch/admission-gdch
-  tag: v1
+  repository: europe-docker.pkg.dev/gardener-project/releases/gardener/gardener-gdc-ci/gardener-extension-admission-gdch
+  # Pin to an immutable SHA256 digest when deploying (for example: "v0.5.7@sha256:<digest>" or "sha256:<digest>").
+  tag: image-tag
   pullPolicy: IfNotPresent
 replicaCount: 1
 resources:

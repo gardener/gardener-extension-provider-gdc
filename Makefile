@@ -118,7 +118,7 @@ FORCE:
 .PHONY: test unittests
 test: unittests
 unittests: $(GINKGO)
-	@go test -race -timeout=3m ./pkg/... ./gdc/... ./gdc-sa-auth-plugin/... ./cmd/...
+	@go test -race -timeout=3m ./pkg/... ./gdc/... ./gdc-sa-auth-plugin/... ./cmd/... ./imagevector/...
 
 .PHONY: test-integration
 test-integration:
