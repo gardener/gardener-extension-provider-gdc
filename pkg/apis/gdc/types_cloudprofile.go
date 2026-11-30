@@ -84,6 +84,34 @@ type OrgConfig struct {
 	CAData string `json:"caData"`
 	// Zones contains zonal API endpoints information
 	Zones []*ZoneEndpoints `json:"zones,omitempty"`
+	// AllowedParentSubnetProjects restricts the GDC projects in which a shoot's
+	// InfrastructureConfig may reference a parent subnet to the shoot's own project
+	// (the project of its service account) and the projects listed here. When empty
+	// or omitted, a parent subnet in any project is accepted.
+	// +optional
+	AllowedParentSubnetProjects []string `json:"allowedParentSubnetProjects,omitempty"`
+	// AllowedImageProjects restricts the GDC projects that NamespacedCloudProfiles
+	// may reference for machine images to vm-system, the projects referenced by the
+	// machine images of this CloudProfile and the projects listed here. When empty
+	// or omitted, any project is accepted.
+	// +optional
+	AllowedImageProjects []string `json:"allowedImageProjects,omitempty"`
+	// AllowedTokenURIHosts lists additional hosts that a service account token_uri
+	// may point to: exact hostnames, IP addresses or "*.<domain>" wildcard patterns.
+	// The hosts derived from globalManagementAPI and zones[].managementAPI are
+	// always allowed: the host of each endpoint and every host below its
+	// organization domain. The organization domain is the endpoint host without its
+	// first label and without a following "apiserver" label (for example
+	// "org1.zone-a.example.com" for
+	// "management-kube.apiserver.org1.zone-a.example.com"), or the endpoint host
+	// itself if its first label is orgName. A public suffix such as "co.uk" is
+	// never used as organization domain. Hosts below the un-zoned organization
+	// domain ("org1.example.com") are also allowed, but only if the zone label in
+	// the endpoint host equals the name of an entry in zones[] and the organization
+	// domain has at least four labels or starts with orgName.
+	// Any other token_uri host has to be listed here.
+	// +optional
+	AllowedTokenURIHosts []string `json:"allowedTokenURIHosts,omitempty"`
 }
 
 // +kubebuilder:object:generate=true

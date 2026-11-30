@@ -92,7 +92,7 @@ func Test_actuator_Delete(t *testing.T) {
 			a := &actuator{
 				client:  tt.client,
 				decoder: serializer.NewCodecFactory(tt.client.Scheme(), serializer.EnableStrict).UniversalDecoder(),
-				getClientAndProject: func(ctx context.Context, c ctrlclient.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (ctrlclient.Client, string, error) {
+				getClientAndProject: func(ctx context.Context, c ctrlclient.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (ctrlclient.Client, string, error) {
 					return tt.client, "garden", nil
 				},
 			}
@@ -181,7 +181,7 @@ func Test_actuator_DeleteErrors(t *testing.T) {
 			a := &actuator{
 				client:  client,
 				decoder: serializer.NewCodecFactory(client.Scheme(), serializer.EnableStrict).UniversalDecoder(),
-				getClientAndProject: func(_ context.Context, _ ctrlclient.Client, _ *gdcclient.OrgClusterConfig, _ corev1.SecretReference, _ *runtime.Scheme) (ctrlclient.Client, string, error) {
+				getClientAndProject: func(_ context.Context, _ ctrlclient.Client, _ *gdcclient.OrgClusterConfig, _ corev1.SecretReference, _ *runtime.Scheme, _ *apisgdc.OrgConfig) (ctrlclient.Client, string, error) {
 					return client, "garden", nil
 				},
 			}
@@ -198,7 +198,7 @@ func Test_actuator_DeleteErrors(t *testing.T) {
 		a := &actuator{
 			client:  client,
 			decoder: serializer.NewCodecFactory(client.Scheme(), serializer.EnableStrict).UniversalDecoder(),
-			getClientAndProject: func(ctx context.Context, c ctrlclient.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (ctrlclient.Client, string, error) {
+			getClientAndProject: func(ctx context.Context, c ctrlclient.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (ctrlclient.Client, string, error) {
 				return nil, "", fmt.Errorf("error creating bastion client")
 			},
 		}

@@ -26,14 +26,16 @@ import (
 
 	"github.com/gardener/gardener/extensions/pkg/controller/bastion"
 
+	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
+	apisgdc "github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc"
 )
 
 type actuator struct {
 	client              client.Client
 	decoder             runtime.Decoder
-	getClientAndProject func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error)
+	getClientAndProject func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, tokenURIOrgConfig *apisgdc.OrgConfig) (client.Client, string, error)
 }
 
 func newActuator(mgr manager.Manager) bastion.Actuator {
@@ -45,8 +47,12 @@ func newActuator(mgr manager.Manager) bastion.Actuator {
 	}
 }
 
-func getClientAndProject(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
-	serviceAccount, err := gdc.GetServiceAccountFromSecretReference(ctx, c, sr)
+// getClientAndProject returns a client for the GDC cluster of orgClusterCfg that authenticates
+// with the service account in the secret, and the project of that service account.
+// If tokenURIOrgConfig is set, the token_uri host of the service account is checked against it
+// first. Delete passes nil, so that the check can never block it.
+func getClientAndProject(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, tokenURIOrgConfig *apisgdc.OrgConfig) (client.Client, string, error) {
+	serviceAccount, err := serviceAccountFromSecret(ctx, c, sr, tokenURIOrgConfig)
 	if err != nil {
 		return nil, "", err
 	}
@@ -57,4 +63,17 @@ func getClientAndProject(ctx context.Context, c client.Client, orgClusterCfg *gd
 	}
 
 	return kubeclient, serviceAccount.Project, nil
+}
+
+func serviceAccountFromSecret(ctx context.Context, c client.Client, sr corev1.SecretReference, tokenURIOrgConfig *apisgdc.OrgConfig) (*auth.ServiceAccount, error) {
+	serviceAccount, err := gdc.GetServiceAccountFromSecretReference(ctx, c, sr)
+	if err != nil {
+		return nil, err
+	}
+	if tokenURIOrgConfig != nil && serviceAccount.TokenURI != "" {
+		if err := gdc.ValidateTokenURIForCloudProfile(serviceAccount.TokenURI, tokenURIOrgConfig); err != nil {
+			return nil, err
+		}
+	}
+	return serviceAccount, nil
 }

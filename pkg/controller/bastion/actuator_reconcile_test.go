@@ -194,7 +194,7 @@ func Test_actuator_Reconcile(t *testing.T) {
 			a := &actuator{
 				client:  tt.client,
 				decoder: serializer.NewCodecFactory(tt.client.Scheme(), serializer.EnableStrict).UniversalDecoder(),
-				getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
+				getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (client.Client, string, error) {
 					return tt.client, project, nil
 				},
 			}
@@ -339,7 +339,7 @@ func Test_actuator_ReconcileErrors(t *testing.T) {
 		ctx                 context.Context
 		log                 logr.Logger
 		bastion             *extensionsv1alpha1.Bastion
-		getClientAndProject func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error)
+		getClientAndProject func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (client.Client, string, error)
 		cluster             *extensionscontroller.Cluster
 		expectedError       string
 	}{
@@ -389,7 +389,7 @@ func Test_actuator_ReconcileErrors(t *testing.T) {
 					},
 				},
 			},
-			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
+			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (client.Client, string, error) {
 				return nil, "", fmt.Errorf("error creating client")
 			},
 			expectedError: "error creating client",
@@ -440,7 +440,7 @@ func Test_actuator_ReconcileErrors(t *testing.T) {
 					},
 				},
 			},
-			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
+			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (client.Client, string, error) {
 				return c, project, nil
 			},
 			expectedError: "error creating virtual machine",
@@ -490,7 +490,7 @@ func Test_actuator_ReconcileErrors(t *testing.T) {
 					},
 				},
 			},
-			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
+			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (client.Client, string, error) {
 				return c, project, nil
 			},
 			expectedError: "could not find any supported bastion image for arch",
@@ -541,7 +541,7 @@ func Test_actuator_ReconcileErrors(t *testing.T) {
 					},
 				},
 			},
-			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
+			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (client.Client, string, error) {
 				return c, project, nil
 			},
 			expectedError: "could not find any supported bastion image for arch",
@@ -577,7 +577,7 @@ func Test_actuator_ReconcileErrors(t *testing.T) {
 					},
 				},
 			},
-			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
+			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (client.Client, string, error) {
 				return c, project, nil
 			},
 			expectedError: "could not find any supported bastion image for arch",
@@ -622,7 +622,7 @@ func Test_actuator_ReconcileErrors(t *testing.T) {
 					},
 				},
 			},
-			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
+			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (client.Client, string, error) {
 				return c, project, nil
 			},
 			expectedError: "no suitable machine found",
@@ -673,7 +673,7 @@ func Test_actuator_ReconcileErrors(t *testing.T) {
 					},
 				},
 			},
-			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
+			getClientAndProject: func(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme, _ *apisgdc.OrgConfig) (client.Client, string, error) {
 				return c, project, nil
 			},
 			expectedError: "could not find any supported bastion image for arch",

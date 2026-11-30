@@ -236,3 +236,110 @@ func TestCloudProfileValidatorError(t *testing.T) {
 		})
 	}
 }
+
+func TestCloudProfileValidatorImageRefsOnUpdate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = core.AddToScheme(scheme)
+	_ = v1beta1.AddToScheme(scheme)
+	_ = apisgdc.AddToScheme(scheme)
+
+	newProfile := func(image string, flavors ...apisgdc.MachineImageFlavor) *core.CloudProfile {
+		return &core.CloudProfile{
+			Spec: core.CloudProfileSpec{
+				ProviderConfig: &runtime.RawExtension{
+					Raw: encode(&apisgdc.CloudProfileConfig{
+						TypeMeta: metav1.TypeMeta{
+							APIVersion: "gdch.provider.extensions.gardener.gdc.goog/__internal",
+							Kind:       "CloudProfileConfig",
+						},
+						MachineImages: []apisgdc.MachineImages{{
+							Name: "machine-img-1",
+							Versions: []apisgdc.MachineImageVersion{{
+								Version:           "1.2.3",
+								Image:             image,
+								Architecture:      ptr.To("amd64"),
+								CapabilityFlavors: flavors,
+							}},
+						}},
+						OrgConfig: &apisgdc.OrgConfig{
+							GlobalManagementAPI: "test-global-api",
+							Zones: []*apisgdc.ZoneEndpoints{{
+								Name:              "test-region-1-zone-1",
+								ManagementAPI:     "test-management-api",
+								InfrastructureAPI: "test-infra-api",
+							}},
+						},
+					}),
+				},
+				MachineImages: []core.MachineImage{{
+					Name:     "machine-img-1",
+					Versions: []core.MachineImageVersion{{ExpirableVersion: core.ExpirableVersion{Version: "1.2.3"}}},
+				}},
+				Regions: []core.Region{{
+					Name:  "test-region-1",
+					Zones: []core.AvailabilityZone{{Name: "test-region-1-zone-1"}},
+				}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		newObj  *core.CloudProfile
+		oldObj  *core.CloudProfile
+		wantErr string
+	}{
+		{
+			name:    "rejects image reference with colon on create",
+			newObj:  newProfile("legacy:image"),
+			wantErr: "must be a valid image name or relative path",
+		},
+		{
+			name:   "allows image reference with colon on update when the old object already contains it",
+			newObj: newProfile("legacy:image", apisgdc.MachineImageFlavor{Image: "legacy:flavor"}),
+			oldObj: newProfile("legacy:image", apisgdc.MachineImageFlavor{Image: "legacy:flavor"}),
+		},
+		{
+			name:    "rejects changed image reference with colon on update",
+			newObj:  newProfile("other:image"),
+			oldObj:  newProfile("legacy:image"),
+			wantErr: "must be a valid image name or relative path",
+		},
+		{
+			name:    "rejects empty image reference on update",
+			newObj:  newProfile(""),
+			oldObj:  newProfile("", apisgdc.MachineImageFlavor{Image: "image"}),
+			wantErr: "must provide an image",
+		},
+		{
+			name:   "allows capabilityFlavor without image when the version has one",
+			newObj: newProfile("image", apisgdc.MachineImageFlavor{}),
+		},
+		{
+			name:    "rejects capabilityFlavor without image when the version has none",
+			newObj:  newProfile("", apisgdc.MachineImageFlavor{}),
+			wantErr: "must provide an image",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+			validator := NewCloudProfileValidator(fakemanager.NewManager(c))
+			var oldObj client.Object
+			if tt.oldObj != nil {
+				oldObj = tt.oldObj
+			}
+			err := validator.Validate(context.Background(), tt.newObj, oldObj)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validator.Validate() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validator.Validate() error = %v, want error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}

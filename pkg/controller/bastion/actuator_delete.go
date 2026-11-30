@@ -55,7 +55,7 @@ func (a *actuator) Delete(ctx context.Context, log logr.Logger, bastion *extensi
 	if err != nil {
 		return fmt.Errorf("error getting org cluster config: %w", err)
 	}
-	kubeClient, project, err := a.getClientAndProject(ctx, a.client, orgClusterCfg, secretReference, a.client.Scheme())
+	kubeClient, project, err := a.getClientAndProject(ctx, a.client, orgClusterCfg, secretReference, a.client.Scheme(), nil)
 	if err != nil {
 		return fmt.Errorf("error creating kube client: %w", err)
 	}
