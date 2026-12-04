@@ -17,14 +17,17 @@ package backupentry
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	objectv1 "github.com/googlecloudplatform/google-distributed-cloud-apis/pkg/apis/public/object/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,7 +43,9 @@ import (
 
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
+	gdcconstants "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/constants"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/s3"
+	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc/storage"
 )
 
@@ -72,25 +77,157 @@ func (m *mockClientFactory) GetOrgClient(gdchConfig *gdcclient.OrgClusterConfig,
 }
 
 func TestActuator_GetETCDSecretData(t *testing.T) {
-	// The GetETCDSecretData function is a simple pass-through and doesn't use
-	// any clients or mocks, so we don't need the complex setup from other tests.
-	// We only need a simple actuator instance.
 	a := &actuator{}
 
-	// Define the input data we will pass to the function.
-	backupSecretData := map[string][]byte{
-		"key1": []byte("value1"),
-		"key2": []byte("value2"),
-	}
+	t.Run("strips org API credentials, preserves S3 keys, and does not mutate input", func(t *testing.T) {
+		cleanBackupJSON, err := json.Marshal(map[string]any{
+			"accessKeyID":                "ak-123",
+			"secretAccessKey":            "sk-456",
+			"endpoint":                   "https://objectstorage.example",
+			"region":                     "zone-a",
+			"s3ForcePathStyle":           true,
+			"insecureSkipVerify":         false,
+			"requestChecksumCalculation": "when_required",
+			"responseChecksumValidation": "when_required",
+			"trustedCaCert":              "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----",
+		})
+		if err != nil {
+			t.Fatalf("failed to marshal clean backup_secret.json: %v", err)
+		}
 
-	// Call the function with dummy context/logger/backupentry as they are not used.
-	gotbackupSecretData, err := a.GetETCDSecretData(context.Background(), logr.Logger{}, nil, backupSecretData)
-	if err != nil {
-		t.Fatalf("GetETCDSecretData() expected no error but got = %v", err)
-	}
-	if !reflect.DeepEqual(backupSecretData, gotbackupSecretData) {
-		t.Errorf("Expected maps to be equal, but they are not. got = %v, want = %v", gotbackupSecretData, backupSecretData)
-	}
+		input := map[string][]byte{
+			gdc.BackupSecretJSONField:                cleanBackupJSON,
+			gdc.AccessKeyIDField:                     []byte("ak-123"),
+			gdc.SecretAccessKeyField:                 []byte("sk-456"),
+			"endpoint":                               []byte("https://objectstorage.example"),
+			"region":                                 []byte("zone-a"),
+			"requestChecksumCalculation":             []byte("when_required"),
+			"responseChecksumValidation":             []byte("when_required"),
+			"trustedCaCert":                          []byte("-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----"),
+			"insecureSkipVerify":                     []byte("false"),
+			"s3ForcePathStyle":                       []byte("true"),
+			v1beta1constants.DataKeyBackupBucketName: []byte("test-bucket"),
+			gdcconstants.ServiceAccountJSONField:     []byte(`{"name":"backup-sa","project":"org-proj","private_key":"secret-key"}`),
+			gdcconstants.GDCHConfigJSONField:         []byte(`{"orgClusterURL":"https://management-kube.org.example","caData":"ZmFrZQ=="}`),
+		}
+		inputSnapshot := make(map[string][]byte, len(input))
+		for k, v := range input {
+			inputSnapshot[k] = append([]byte(nil), v...)
+		}
+
+		got, err := a.GetETCDSecretData(context.Background(), logr.Discard(), nil, input)
+		if err != nil {
+			t.Fatalf("GetETCDSecretData() unexpected error = %v", err)
+		}
+
+		if _, exists := got[gdcconstants.ServiceAccountJSONField]; exists {
+			t.Errorf("GetETCDSecretData() must strip %q", gdcconstants.ServiceAccountJSONField)
+		}
+		if _, exists := got[gdcconstants.GDCHConfigJSONField]; exists {
+			t.Errorf("GetETCDSecretData() must strip %q", gdcconstants.GDCHConfigJSONField)
+		}
+
+		want := make(map[string][]byte, len(inputSnapshot)-2)
+		for k, v := range inputSnapshot {
+			if k == gdcconstants.ServiceAccountJSONField || k == gdcconstants.GDCHConfigJSONField {
+				continue
+			}
+			want[k] = v
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("GetETCDSecretData() mismatch (-want +got):\n%s", diff)
+		}
+
+		// Verify input map was not mutated in place and byte slices are independent copies.
+		if !reflect.DeepEqual(input, inputSnapshot) {
+			t.Errorf("GetETCDSecretData() mutated caller's input map")
+		}
+		got[gdc.AccessKeyIDField][0] = 'X'
+		got["extra"] = []byte("mutated")
+		if !reflect.DeepEqual(input, inputSnapshot) {
+			t.Errorf("mutating returned map/slices affected caller's input map")
+		}
+	})
+
+	t.Run("strips legacy embedded org credentials inside backup_secret.json", func(t *testing.T) {
+		legacyBackupJSON, err := json.Marshal(map[string]any{
+			"accessKeyID":                        "ak-123",
+			"secretAccessKey":                    "sk-456",
+			"endpoint":                           "https://objectstorage.example",
+			"region":                             "zone-a",
+			"s3ForcePathStyle":                   true,
+			"insecureSkipVerify":                 false,
+			"requestChecksumCalculation":         "when_required",
+			"responseChecksumValidation":         "when_required",
+			"trustedCaCert":                      "fake-ca",
+			gdcconstants.GDCHConfigJSONField:     []byte(`{"orgClusterURL":"https://management-kube.org.example"}`),
+			gdcconstants.ServiceAccountJSONField: []byte(`{"name":"backup-sa","private_key":"secret-key"}`),
+		})
+		if err != nil {
+			t.Fatalf("failed to marshal legacy backup_secret.json: %v", err)
+		}
+
+		input := map[string][]byte{
+			gdc.BackupSecretJSONField:            append([]byte(nil), legacyBackupJSON...),
+			gdc.AccessKeyIDField:                 []byte("ak-123"),
+			gdc.SecretAccessKeyField:             []byte("sk-456"),
+			gdcconstants.ServiceAccountJSONField: []byte(`{"name":"backup-sa","private_key":"secret-key"}`),
+			gdcconstants.GDCHConfigJSONField:     []byte(`{"orgClusterURL":"https://management-kube.org.example"}`),
+		}
+
+		got, err := a.GetETCDSecretData(context.Background(), logr.Discard(), nil, input)
+		if err != nil {
+			t.Fatalf("GetETCDSecretData() unexpected error = %v", err)
+		}
+
+		var gotJSON map[string]any
+		if err := json.Unmarshal(got[gdc.BackupSecretJSONField], &gotJSON); err != nil {
+			t.Fatalf("failed to unmarshal sanitized %s: %v", gdc.BackupSecretJSONField, err)
+		}
+		if _, exists := gotJSON[gdcconstants.ServiceAccountJSONField]; exists {
+			t.Errorf("%s must not contain %q", gdc.BackupSecretJSONField, gdcconstants.ServiceAccountJSONField)
+		}
+		if _, exists := gotJSON[gdcconstants.GDCHConfigJSONField]; exists {
+			t.Errorf("%s must not contain %q", gdc.BackupSecretJSONField, gdcconstants.GDCHConfigJSONField)
+		}
+		wantJSON := map[string]any{
+			"accessKeyID":                "ak-123",
+			"secretAccessKey":            "sk-456",
+			"endpoint":                   "https://objectstorage.example",
+			"region":                     "zone-a",
+			"s3ForcePathStyle":           true,
+			"insecureSkipVerify":         false,
+			"requestChecksumCalculation": "when_required",
+			"responseChecksumValidation": "when_required",
+			"trustedCaCert":              "fake-ca",
+		}
+		if diff := cmp.Diff(wantJSON, gotJSON); diff != "" {
+			t.Errorf("sanitized %s mismatch (-want +got):\n%s", gdc.BackupSecretJSONField, diff)
+		}
+		if !reflect.DeepEqual(input[gdc.BackupSecretJSONField], legacyBackupJSON) {
+			t.Errorf("GetETCDSecretData() mutated input %s slice", gdc.BackupSecretJSONField)
+		}
+	})
+
+	t.Run("fails closed on malformed backup_secret.json", func(t *testing.T) {
+		input := map[string][]byte{
+			gdc.BackupSecretJSONField: []byte("{not-json"),
+		}
+		_, err := a.GetETCDSecretData(context.Background(), logr.Discard(), nil, input)
+		if err == nil || !strings.Contains(err.Error(), gdc.BackupSecretJSONField) {
+			t.Fatalf("expected error referencing %q, got %v", gdc.BackupSecretJSONField, err)
+		}
+	})
+
+	t.Run("handles nil input safely", func(t *testing.T) {
+		got, err := a.GetETCDSecretData(context.Background(), logr.Discard(), nil, nil)
+		if err != nil {
+			t.Fatalf("GetETCDSecretData() unexpected error = %v", err)
+		}
+		if got == nil || len(got) != 0 {
+			t.Errorf("expected empty non-nil map, got %v", got)
+		}
+	})
 }
 
 func TestActuator_Delete(t *testing.T) {
