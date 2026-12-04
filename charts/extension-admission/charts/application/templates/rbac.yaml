@@ -30,6 +30,7 @@ rules:
   - get
   - list
   - watch
+# Required by the SecretBinding and CredentialsBinding admission validators to read referenced provider credential secrets.
 - apiGroups:
   - ""
   resources:
@@ -54,6 +55,14 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - mutatingwebhookconfigurations
+  - validatingwebhookconfigurations
+  resourceNames:
+  - {{ include "name" . }}
+  verbs:
   - patch
   - update
 ---

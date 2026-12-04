@@ -160,6 +160,11 @@ var (
 			{
 				Name: "cloud-controller-manager",
 				Objects: []*chart.Object{
+					{Type: &rbacv1.ClusterRole{}, Name: "extensions.gardener.cloud:provider-gdch:cloud-controller-manager"},
+					{Type: &rbacv1.ClusterRoleBinding{}, Name: "extensions.gardener.cloud:provider-gdch:cloud-controller-manager"},
+					{Type: &rbacv1.Role{}, Name: "extensions.gardener.cloud:provider-gdch:cloud-controller-manager"},
+					{Type: &rbacv1.RoleBinding{}, Name: "extensions.gardener.cloud:provider-gdch:cloud-controller-manager"},
+					{Type: &rbacv1.RoleBinding{}, Name: "extensions.gardener.cloud:provider-gdch:cloud-controller-manager:auth-reader"},
 					{Type: &rbacv1.ClusterRole{}, Name: "system:controller:cloud-node-controller"},
 					{Type: &rbacv1.ClusterRoleBinding{}, Name: "system:controller:cloud-node-controller"},
 					{Type: &rbacv1.ClusterRole{}, Name: "gvm:cloud-provider"},
