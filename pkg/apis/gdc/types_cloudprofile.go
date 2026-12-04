@@ -84,6 +84,22 @@ type OrgConfig struct {
 	CAData string `json:"caData"`
 	// Zones contains zonal API endpoints information
 	Zones []*ZoneEndpoints `json:"zones,omitempty"`
+	// AllowedParentSubnetProjects is an optional allowlist of GDC project namespaces
+	// (in addition to the shoot's own service account project) from which a shoot's
+	// InfrastructureConfig may reference a parent subnet.
+	// +optional
+	AllowedParentSubnetProjects []string `json:"allowedParentSubnetProjects,omitempty"`
+	// AllowedImageProjects is an optional allowlist of GDC project namespaces
+	// (in addition to vm-system and projects referenced by the parent CloudProfile)
+	// that NamespacedCloudProfiles may reference for machine images.
+	// +optional
+	AllowedImageProjects []string `json:"allowedImageProjects,omitempty"`
+	// AllowedTokenURIHosts is an optional allowlist of hostnames or "*.<domain>"
+	// wildcard patterns permitted for service account token_uri endpoints. When
+	// omitted, allowed domains are derived from the configured management API
+	// endpoints in this OrgConfig.
+	// +optional
+	AllowedTokenURIHosts []string `json:"allowedTokenURIHosts,omitempty"`
 }
 
 // +kubebuilder:object:generate=true
