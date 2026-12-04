@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,7 +36,10 @@ import (
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/controller/dnsrecord"
 )
 
-const testIP = "192.0.2.1"
+const (
+	testIP         = "192.0.2.1"
+	testWildcardIP = "192.0.2.2"
+)
 
 type dnsrecordControllerFixture struct {
 	*commonTestFixture
@@ -74,30 +78,100 @@ func setupDNSRecordFixture(t *testing.T, common *commonTestFixture) *dnsrecordCo
 
 func (f *dnsrecordControllerFixture) test(t *testing.T) {
 	t.Logf("Running dnsrecord-controller presubmit test for commit %q", *commitHash)
-	ctx, cancel := context.WithTimeout(context.Background(), f.timeout)
-	defer cancel()
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), f.timeout)
+	defer setupCancel()
 
-	// Create DNSRecord Secret
-	f.createDNSRecordSecret(t, ctx)
+	// Create DNSRecord Secret shared across subtests; cleaned up after subtests finish.
+	f.createDNSRecordSecret(t, setupCtx)
 
-	// Create DNSRecord and Wait for Ready
-	f.createAndVerifyDNSRecord(ctx, t)
+	t.Run("BasicLifecycle", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), f.timeout)
+		defer cancel()
 
-	// Verify RRS Existence
-	f.waitForRRSReady(ctx, t)
+		// Create DNSRecord and Wait for Ready
+		f.createAndVerifyDNSRecord(ctx, t, f.dnsRecordName, f.domainName, f.ip)
 
-	// Delete DNSRecord and Verify Cleanup
-	f.deleteAndVerifyCleanup(ctx, t)
+		// Verify RRS Existence
+		f.waitForRRSReady(ctx, t, f.domainName, f.ip)
+
+		// Delete DNSRecord and Verify Cleanup
+		f.deleteAndVerifyCleanup(ctx, t, f.dnsRecordName, f.domainName)
+	})
+
+	t.Run("WildcardAndApexIsolation", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), f.timeout)
+		defer cancel()
+
+		apexDomain := fmt.Sprintf("test-%s.%s", *commitHash, *managedDNSZone)
+		wildcardDomain := "*." + apexDomain
+		apexRecordName := "dnsrecord-apex-" + *commitHash
+		wildcardRecordName := "dnsrecord-wildcard-" + *commitHash
+
+		apexRRSName := dnsrecord.GetDNSRecordSetName("A", apexDomain)
+		wildcardRRSName := dnsrecord.GetDNSRecordSetName("A", wildcardDomain)
+		if apexRRSName == wildcardRRSName {
+			t.Fatalf("expected distinct ResourceRecordSet names for apex %q and wildcard %q, both mapped to %q", apexDomain, wildcardDomain, apexRRSName)
+		}
+
+		// Create apex DNSRecord first and capture its ResourceRecordSet UID.
+		f.createAndVerifyDNSRecord(ctx, t, apexRecordName, apexDomain, testIP)
+		apexRRS := f.waitForRRSReady(ctx, t, apexDomain, testIP)
+		apexUID := apexRRS.UID
+
+		// Create colliding wildcard DNSRecord for the same domain with a different IP.
+		f.createAndVerifyDNSRecord(ctx, t, wildcardRecordName, wildcardDomain, testWildcardIP)
+		wildcardRRS := f.waitForRRSReady(ctx, t, wildcardDomain, testWildcardIP)
+		if strings.TrimSuffix(wildcardRRS.Spec.Name, ".") != wildcardDomain {
+			t.Fatalf("wildcard ResourceRecordSet spec.name = %q, want %q", wildcardRRS.Spec.Name, wildcardDomain)
+		}
+
+		// Verify the apex ResourceRecordSet was not clobbered by the wildcard creation.
+		apexAfterWildcardCreate := &globalnetworkingv1.ResourceRecordSet{}
+		if err := f.globalClient.Get(ctx, client.ObjectKey{Name: apexRRSName, Namespace: *project}, apexAfterWildcardCreate); err != nil {
+			t.Fatalf("failed to fetch apex ResourceRecordSet %s after wildcard creation: %v", apexRRSName, err)
+		}
+		if apexAfterWildcardCreate.UID != apexUID {
+			t.Fatalf("apex ResourceRecordSet UID changed from %s to %s after wildcard creation", apexUID, apexAfterWildcardCreate.UID)
+		}
+		if strings.TrimSuffix(apexAfterWildcardCreate.Spec.Name, ".") != apexDomain {
+			t.Fatalf("apex ResourceRecordSet spec.name = %q, want %q", apexAfterWildcardCreate.Spec.Name, apexDomain)
+		}
+		if len(apexAfterWildcardCreate.Spec.RRData) != 1 || apexAfterWildcardCreate.Spec.RRData[0] != testIP {
+			t.Fatalf("apex ResourceRecordSet rrData = %v, want [%s]", apexAfterWildcardCreate.Spec.RRData, testIP)
+		}
+
+		// Delete wildcard DNSRecord and verify only the wildcard ResourceRecordSet is removed.
+		f.deleteAndVerifyCleanup(ctx, t, wildcardRecordName, wildcardDomain)
+
+		apexAfterWildcardDelete := &globalnetworkingv1.ResourceRecordSet{}
+		if err := f.globalClient.Get(ctx, client.ObjectKey{Name: apexRRSName, Namespace: *project}, apexAfterWildcardDelete); err != nil {
+			t.Fatalf("apex ResourceRecordSet %s was unexpectedly affected by wildcard deletion: %v", apexRRSName, err)
+		}
+		if apexAfterWildcardDelete.DeletionTimestamp != nil {
+			t.Fatalf("apex ResourceRecordSet %s is terminating after wildcard deletion", apexRRSName)
+		}
+		if apexAfterWildcardDelete.UID != apexUID {
+			t.Fatalf("apex ResourceRecordSet UID changed from %s to %s after wildcard deletion", apexUID, apexAfterWildcardDelete.UID)
+		}
+		if len(apexAfterWildcardDelete.Spec.RRData) != 1 || apexAfterWildcardDelete.Spec.RRData[0] != testIP {
+			t.Fatalf("apex ResourceRecordSet rrData = %v after wildcard deletion, want [%s]", apexAfterWildcardDelete.Spec.RRData, testIP)
+		}
+
+		// Clean up the apex DNSRecord and verify its ResourceRecordSet is deleted.
+		f.deleteAndVerifyCleanup(ctx, t, apexRecordName, apexDomain)
+	})
 }
 
-func (f *dnsrecordControllerFixture) waitForRRSReady(ctx context.Context, t *testing.T) {
-	rrsName := dnsrecord.GetDNSRecordSetName("A", f.domainName)
-	t.Logf("Waiting for resourceRecordSet to be ready. Name: %s", rrsName)
+func (f *dnsrecordControllerFixture) waitForRRSReady(ctx context.Context, t *testing.T, domainName, expectedIP string) *globalnetworkingv1.ResourceRecordSet {
+	t.Helper()
+	rrsName := dnsrecord.GetDNSRecordSetName("A", domainName)
+	t.Logf("Waiting for resourceRecordSet to be ready. Name: %s, Domain: %s", rrsName, domainName)
 
 	rrsKey := client.ObjectKey{
 		Name:      rrsName,
 		Namespace: *project,
 	}
+	var readyRRS *globalnetworkingv1.ResourceRecordSet
 	err := wait.PollUntilContextTimeout(ctx, f.interval, f.timeout, true, func(ctx context.Context) (bool, error) {
 		rrs := &globalnetworkingv1.ResourceRecordSet{}
 		err := f.globalClient.Get(ctx, rrsKey, rrs)
@@ -108,7 +182,7 @@ func (f *dnsrecordControllerFixture) waitForRRSReady(ctx context.Context, t *tes
 		}
 
 		// RRS found, verify the data is correct
-		if len(rrs.Spec.RRData) > 0 && rrs.Spec.RRData[0] == f.ip {
+		if len(rrs.Spec.RRData) > 0 && rrs.Spec.RRData[0] == expectedIP {
 			if len(rrs.Status.Zones) == 0 {
 				t.Logf("Waiting: RRS has no status zones yet")
 				return false, nil
@@ -141,23 +215,26 @@ func (f *dnsrecordControllerFixture) waitForRRSReady(ctx context.Context, t *tes
 					return false, nil
 				}
 			}
+			readyRRS = rrs
 			return true, nil
 		}
 
 		// If RRS exists but IP is wrong (stale data), continue polling
-		t.Logf("RRS exist but IP mismatch, want: %s, got: %v", f.ip, rrs.Spec.RRData)
+		t.Logf("RRS exist but IP mismatch, want: %s, got: %v", expectedIP, rrs.Spec.RRData)
 		return false, nil
 	})
 
 	if err != nil {
-		t.Fatalf("Timed out waiting for ResourceRecordSet %s to exist with IP %s: %v", rrsName, f.ip, err)
+		t.Fatalf("Timed out waiting for ResourceRecordSet %s to exist with IP %s: %v", rrsName, expectedIP, err)
 	}
 
 	t.Logf("Success: ResourceRecordSet %v is ready", rrsName)
+	return readyRRS
 }
 
-func (f *dnsrecordControllerFixture) waitForRRSDeleted(ctx context.Context, t *testing.T) {
-	rrsName := dnsrecord.GetDNSRecordSetName("A", f.domainName)
+func (f *dnsrecordControllerFixture) waitForRRSDeleted(ctx context.Context, t *testing.T, domainName string) {
+	t.Helper()
+	rrsName := dnsrecord.GetDNSRecordSetName("A", domainName)
 	t.Logf("Waiting for resourceRecordSet to be deleted, Name: %s", rrsName)
 
 	rrsKey := client.ObjectKey{
@@ -179,41 +256,41 @@ func (f *dnsrecordControllerFixture) waitForRRSDeleted(ctx context.Context, t *t
 	if err != nil {
 		t.Fatalf("Timed out waiting for ResourceRecordSet %s to be deleted: %v", rrsName, err)
 	}
-	t.Logf("Success: ResourceRecordSet verified deleted")
-	return
+	t.Logf("Success: ResourceRecordSet %s verified deleted", rrsName)
 }
 
-func (f *dnsrecordControllerFixture) createAndVerifyDNSRecord(ctx context.Context, t *testing.T) {
-	dnsrecord := &extensionsv1alpha1.DNSRecord{
+func (f *dnsrecordControllerFixture) createAndVerifyDNSRecord(ctx context.Context, t *testing.T, dnsRecordName, domainName, ip string) {
+	t.Helper()
+	dnsRecordObj := &extensionsv1alpha1.DNSRecord{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      f.dnsRecordName,
+			Name:      dnsRecordName,
 			Namespace: f.namespace,
 		},
 		Spec: extensionsv1alpha1.DNSRecordSpec{
 			DefaultSpec: extensionsv1alpha1.DefaultSpec{
 				Type: "gdch-dns",
 			},
-			Name: f.domainName,
+			Name: domainName,
 			SecretRef: corev1.SecretReference{
 				Name:      f.secretName,
 				Namespace: f.namespace,
 			},
 			RecordType: extensionsv1alpha1.DNSRecordTypeA,
-			Values:     []string{f.ip},
+			Values:     []string{ip},
 		},
 	}
 
-	t.Logf("Creating DNSRecord: %s", f.dnsRecordName)
-	if err := f.vucClient.Create(ctx, dnsrecord); err != nil {
-		t.Fatalf("Failed to create DNSRecord: %v", err)
+	t.Logf("Creating DNSRecord: %s (domain=%s, ip=%s)", dnsRecordName, domainName, ip)
+	if err := f.vucClient.Create(ctx, dnsRecordObj); err != nil {
+		t.Fatalf("Failed to create DNSRecord %s: %v", dnsRecordName, err)
 	}
 	t.Cleanup(func() {
-		t.Logf("Cleanup: Ensuring DNSRecord %s is deleted", f.dnsRecordName)
+		t.Logf("Cleanup: Ensuring DNSRecord %s is deleted", dnsRecordName)
 		cleanupContext, cancel := context.WithTimeout(context.Background(), f.timeout)
 		defer cancel()
-		err := f.vucClient.Delete(cleanupContext, dnsrecord)
+		err := f.vucClient.Delete(cleanupContext, dnsRecordObj)
 		if client.IgnoreNotFound(err) != nil {
-			t.Logf("Warning: Failed to clean up DNSRecord: %v", err)
+			t.Logf("Warning: Failed to clean up DNSRecord %s: %v", dnsRecordName, err)
 		}
 
 		// Wait until DNSRecord is cleaned up to prevent leaks.
@@ -223,7 +300,7 @@ func (f *dnsrecordControllerFixture) createAndVerifyDNSRecord(ctx context.Contex
 		// leaving orphaned GDCH resources behind.
 		if err := wait.PollUntilContextTimeout(cleanupContext, f.interval, f.timeout, true, func(ctx context.Context) (bool, error) {
 			obj := &extensionsv1alpha1.DNSRecord{}
-			err := f.vucClient.Get(ctx, client.ObjectKeyFromObject(dnsrecord), obj)
+			err := f.vucClient.Get(ctx, client.ObjectKeyFromObject(dnsRecordObj), obj)
 			if apierrors.IsNotFound(err) {
 				return true, nil
 			}
@@ -232,7 +309,7 @@ func (f *dnsrecordControllerFixture) createAndVerifyDNSRecord(ctx context.Contex
 			}
 			return false, nil
 		}); err != nil {
-			t.Errorf("error waiting for DNSRecord object to be deleted: %v", err)
+			t.Errorf("error waiting for DNSRecord object %s to be deleted: %v", dnsRecordName, err)
 		}
 	})
 
@@ -247,7 +324,7 @@ func (f *dnsrecordControllerFixture) createAndVerifyDNSRecord(ctx context.Contex
 			return f.vucClient.Watch(ctx, &extensionsv1alpha1.DNSRecordList{}, listOptions...)
 		},
 		func(obj *extensionsv1alpha1.DNSRecord) bool {
-			if obj.Name != f.dnsRecordName {
+			if obj.Name != dnsRecordName {
 				return false
 			}
 			if obj.Status.LastOperation != nil &&
@@ -262,31 +339,32 @@ func (f *dnsrecordControllerFixture) createAndVerifyDNSRecord(ctx context.Contex
 		},
 	)
 	if err != nil {
-		t.Fatalf("Failed to create DNSRecord: %v", err)
+		t.Fatalf("Failed to create DNSRecord %s: %v", dnsRecordName, err)
 	}
 }
 
-// deleteAndVerifyCleanup delete DNSRecord then verify DNSRecord and ResourceRecordSet do not exist
-func (f *dnsrecordControllerFixture) deleteAndVerifyCleanup(ctx context.Context, t *testing.T) {
-	t.Logf("Deleting DNSRecord: %s", f.dnsRecordName)
+// deleteAndVerifyCleanup deletes the DNSRecord then verifies both the DNSRecord and ResourceRecordSet do not exist.
+func (f *dnsrecordControllerFixture) deleteAndVerifyCleanup(ctx context.Context, t *testing.T, dnsRecordName, domainName string) {
+	t.Helper()
+	t.Logf("Deleting DNSRecord: %s", dnsRecordName)
 
-	dnsrecord := &extensionsv1alpha1.DNSRecord{
+	dnsRecordObj := &extensionsv1alpha1.DNSRecord{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      f.dnsRecordName,
+			Name:      dnsRecordName,
 			Namespace: f.namespace,
 		},
 	}
 
-	if err := f.vucClient.Delete(ctx, dnsrecord); err != nil {
+	if err := f.vucClient.Delete(ctx, dnsRecordObj); err != nil {
 		if !apierrors.IsNotFound(err) {
-			t.Fatalf("Failed to delete DNSRecord: %v", err)
+			t.Fatalf("Failed to delete DNSRecord %s: %v", dnsRecordName, err)
 		}
 	}
 
 	// Wait until DNSRecord is cleaned up
 	err := wait.PollUntilContextTimeout(ctx, f.interval, f.timeout, true, func(ctx context.Context) (bool, error) {
 		obj := &extensionsv1alpha1.DNSRecord{}
-		err := f.vucClient.Get(ctx, client.ObjectKeyFromObject(dnsrecord), obj)
+		err := f.vucClient.Get(ctx, client.ObjectKeyFromObject(dnsRecordObj), obj)
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
@@ -297,10 +375,10 @@ func (f *dnsrecordControllerFixture) deleteAndVerifyCleanup(ctx context.Context,
 	})
 
 	if err != nil {
-		t.Fatalf("Timed out waiting for DNSRecord k8s object to be deleted: %v", err)
+		t.Fatalf("Timed out waiting for DNSRecord k8s object %s to be deleted: %v", dnsRecordName, err)
 	}
 
-	f.waitForRRSDeleted(ctx, t)
+	f.waitForRRSDeleted(ctx, t, domainName)
 }
 
 func (f *dnsrecordControllerFixture) createDNSRecordSecret(t *testing.T, ctx context.Context) {
