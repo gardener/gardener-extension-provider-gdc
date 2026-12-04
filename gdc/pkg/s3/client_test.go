@@ -6,6 +6,7 @@ package s3
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -234,5 +235,31 @@ func TestDeleteObjectsWithPrefixListErrors(t *testing.T) {
 				t.Fatalf("missing bucket error not preserved: %v", err)
 			}
 		})
+	}
+}
+
+func TestNewGDCHS3Client_TLSConfigAndInvalidCA(t *testing.T) {
+	if _, err := NewGDCHS3Client(&Config{
+		AccessKeyId:     "test",
+		SecretAccessKey: "test",
+		Region:          "test",
+		EndpointUrl:     "https://s3.example.com",
+		S3Certificate:   []byte("not-a-valid-pem"),
+	}); err == nil {
+		t.Fatal("expected error for invalid S3 CA PEM")
+	}
+
+	cfg := &Config{
+		AccessKeyId:     "test",
+		SecretAccessKey: "test",
+		Region:          "test",
+		EndpointUrl:     "https://s3.example.com",
+	}
+	if _, err := NewGDCHS3Client(cfg); err != nil {
+		t.Fatalf("unexpected error with system cert pool: %v", err)
+	}
+	tr, ok := cfg.CustomHttpClient.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("expected TLS 1.2 minimum version on default S3 transport, got %+v", cfg.CustomHttpClient.Transport)
 	}
 }

@@ -19,7 +19,10 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/gardener/gardener/pkg/apis/core"
 	"github.com/gardener/gardener/pkg/apis/core/install"
+	gardensecurity "github.com/gardener/gardener/pkg/apis/security"
+	securityinstall "github.com/gardener/gardener/pkg/apis/security/install"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +37,7 @@ import (
 func TestSecretWebhookEnabledByDefault(t *testing.T) {
 	scheme := runtime.NewScheme()
 	install.Install(scheme)
+	securityinstall.Install(scheme)
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -84,4 +88,41 @@ func TestSecretWebhookEnabledByDefault(t *testing.T) {
 		return
 	}
 	t.Fatal("Secret admission webhook is not enabled by default")
+}
+
+func TestCoreValidatorRegistersBindingWebhooks(t *testing.T) {
+	scheme := runtime.NewScheme()
+	install.Install(scheme)
+	securityinstall.Install(scheme)
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	mgr := fakemanager.NewManager(fake.NewClientBuilder().WithScheme(scheme).Build())
+	options := GardenWebhookSwitchOptions()
+	if err := options.Complete(); err != nil {
+		t.Fatal(err)
+	}
+	webhooks, err := options.Completed().WebhooksFactory(mgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, webhook := range webhooks {
+		if webhook.Name != validator.Name {
+			continue
+		}
+		var hasSecretBinding, hasCredentialsBinding bool
+		for _, typ := range webhook.Types {
+			switch typ.Obj.(type) {
+			case *core.SecretBinding: //nolint:staticcheck // SA1019: SecretBinding remains supported alongside CredentialsBinding.
+				hasSecretBinding = true
+			case *gardensecurity.CredentialsBinding:
+				hasCredentialsBinding = true
+			}
+		}
+		if !hasSecretBinding || !hasCredentialsBinding {
+			t.Fatalf("expected core-validator to register SecretBinding (%v) and CredentialsBinding (%v)", hasSecretBinding, hasCredentialsBinding)
+		}
+		return
+	}
+	t.Fatal("core-validator webhook not found")
 }

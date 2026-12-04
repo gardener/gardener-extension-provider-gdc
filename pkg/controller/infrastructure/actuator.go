@@ -482,6 +482,11 @@ func reconcileRootSubnet(
 				return nil, fmt.Errorf("terminal error: root subnet %q already exists and belongs to an older legacy shoot. Please use a different shoot name to fix", curSubnet.Name)
 			}
 
+			// Refuse to adopt or mutate a subnet that was not created by this controller.
+			if curSubnet.Spec.IPv4Request == nil || curSubnet.Spec.ParentReference == nil {
+				return nil, fmt.Errorf("terminal error: root subnet %q already exists without an IPv4 request or parent reference and was not created for this shoot", curSubnet.Name)
+			}
+
 			// If ProviderStatus is NOT nil, it's the legacy shoot reconciling itself. Adopt it.
 			patch := client.MergeFrom(curSubnet.DeepCopy())
 			if curSubnet.Labels == nil {
@@ -493,6 +498,12 @@ func reconcileRootSubnet(
 			if err := globalKubeclient.Patch(ctx, curSubnet, patch); err != nil {
 				return nil, fmt.Errorf("failed to adopt legacy subnet with ownership labels: %w", err)
 			}
+		}
+
+		// A subnet without an IPv4 request or parent reference was not created by this controller.
+		// Refuse to compare or replace it instead of dereferencing nil fields.
+		if curSubnet.Spec.IPv4Request == nil || curSubnet.Spec.ParentReference == nil {
+			return nil, fmt.Errorf("terminal error: root subnet %q already exists without an IPv4 request or parent reference and was not created for this shoot", curSubnet.Name)
 		}
 
 		cidrChanged := !ptrutil.Equal(desiredSubnet.Spec.IPv4Request.CIDR, curSubnet.Spec.IPv4Request.CIDR)
@@ -557,6 +568,11 @@ func reconcileGlobalSubnet(
 			return nil, err
 		}
 	} else {
+		// A subnet without an IPv4 request or parent reference was not created by this controller.
+		// Refuse to compare or replace it instead of dereferencing nil fields.
+		if curSubnet.Spec.IPv4Request == nil || curSubnet.Spec.ParentReference == nil {
+			return nil, fmt.Errorf("terminal error: zone subnet %q already exists without an IPv4 request or parent reference and was not created for this shoot", curSubnet.Name)
+		}
 		if !ptrutil.Equal(curSubnet.Spec.IPv4Request.CIDR, &subnetCIDR) || curSubnet.Spec.ParentReference.Name != infrastructure.Name {
 			zonalSubnet := "z-" + infrastructure.Name + "-" + *propagationZone
 			err = deleteZonalSubnet(ctx, zonalKubeClients[*propagationZone], serviceAccount.Project, zonalSubnet)
