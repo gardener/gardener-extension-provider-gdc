@@ -110,7 +110,7 @@ func main() {
 
 	flags := cmd.Flags()
 	flags.StringVar(&audience, audienceFlag, "", "Audience")
-	flags.StringVar(&keyFile, keyFileFlag, "", "Path to the priavte key file")
+	flags.StringVar(&keyFile, keyFileFlag, "", "Path to the private key file")
 	flags.StringVar(&keyString, keyStringFlag, "", "Base64 encoding of the private key")
 	flags.StringVar(&caCert, caCertFlag, "", "Base64 encoding of Certificate Authority Data")
 
@@ -156,7 +156,7 @@ func (cw *credentialWriter) Write() error {
 }
 
 func readFile(path string) ([]byte, error) {
-	bytes, err := os.ReadFile(filepath.Clean(path)) // #nosec G304 -- trusted credential file path from CLI flag
+	bytes, err := os.ReadFile(filepath.Clean(path)) // #nosec G304 -- file path comes from --key-file CLI flag or ca_cert_path in the credential JSON
 	if err != nil {
 		return nil, fmt.Errorf("read file %q: %w", path, err)
 	}
