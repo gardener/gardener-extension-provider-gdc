@@ -13,6 +13,23 @@ This repository contains the following components, located in `cmd/` and `gdc-sa
 *   **Extension Admission (`gardener-extension-admission-gdc`)**: Admission webhook controller validating and mutating GDC Shoot and CloudProfile configurations.
 *   **Service Account Auth Plugin (`gdc-sa-auth-plugin`)**: Executable credential plugin for Kubernetes client authentication with GDC service accounts.
 
+## Image Verification & Digest Pinning
+
+Release-managed container images in `imagevector/images.yaml` (`cloud-controller-manager` and `machine-controller-manager-provider-gdch`) are pinned to immutable SHA256 image digests using Gardener's `<tag>@sha256:<digest>` format.
+
+Landscape-specific CSI images (`csi-driver`, `csi-provisioner`, `csi-attacher`, `csi-liveness-probe`, `csi-node-driver-registrar`, and optional snapshotter/resizer images) are configured as non-routable placeholders in `imagevector/images.yaml` and are expected to be supplied per landscape via `imageVectorOverwrite`. Because CSI components run with elevated privileges on seed and shoot nodes, Gardener operators **must** pin every `imageVectorOverwrite` entry—as well as the `image.tag` values in the `extension-provider` and `extension-admission` Helm charts—using immutable SHA256 digests (`<tag>@sha256:<64-hex-digest>` or `sha256:<64-hex-digest>`) rather than mutable tags such as `v1` or `latest`:
+
+```yaml
+imageVectorOverwrite: |
+  images:
+  - name: csi-driver
+    repository: <landscape-registry>/gardener/csi-driver
+    tag: "v1.0.0@sha256:<64-hex-digest>"
+  - name: csi-provisioner
+    repository: <landscape-registry>/gardener/origin-csi-external-provisioner
+    tag: "sha256:<64-hex-digest>"
+```
+
 ## Development & Build Workflow
 
 This repository uses a standard Go toolchain and `Makefile` matching upstream Gardener build standards.

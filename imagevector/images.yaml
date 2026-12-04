@@ -15,7 +15,7 @@
 images:
   - name: cloud-controller-manager
     repository: europe-docker.pkg.dev/gardener-project/releases/gardener/gardener-gdc-ci/cloud-controller-manager-gdch
-    tag: v0.5.7
+    tag: v0.5.7@sha256:9d3e66c0609c343f8584e1f2ad7a9a38441d0142711e16b805c07c39ec1c12d8
     sourceRepository: github.com/GoogleCloudPlatform/cloud-provider-gdc
     labels:
       - name: gardener.cloud/cve-categorisation
@@ -29,7 +29,7 @@ images:
         signing: false
   - name: machine-controller-manager-provider-gdch
     repository: europe-docker.pkg.dev/gardener-project/releases/gardener/gardener-gdc-ci/machine-controller-manager-provider-gdch
-    tag: v0.5.9
+    tag: v0.5.9@sha256:fe61de4db9b5db722e93e8cc186c56242892f527ff139b87b023a9ef9f115c70
     sourceRepository: github.com/gardener/machine-controller-manager-provider-gdc
     labels:
       - name: gardener.cloud/cve-categorisation
@@ -41,6 +41,9 @@ images:
           integrity_requirement: high
           availability_requirement: low
         signing: false
+  # Landscape-specific CSI images below are non-routable placeholders (.test TLD).
+  # Operators must override them via imageVectorOverwrite with immutable SHA256
+  # digest-pinned references (for example, tag: "v1.2.3@sha256:<digest>" or tag: "sha256:<digest>").
   - name: csi-driver
     repository: myinstance-sapbtp.org-1.zone1.google.gdch.test/gardener/csi-driver
     tag: v1
