@@ -15,6 +15,8 @@
 package dnsrecord
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -23,31 +25,92 @@ import (
 const (
 	// DNSDefaultTTL is the default TTL in seconds for DNS records.
 	DNSDefaultTTL = 300
+	// dnsMaxTTL is the maximum TTL in seconds accepted by the GDC ResourceRecordSet API.
+	dnsMaxTTL = 2000000000
+	// maxRRSNameLength keeps generated ResourceRecordSet names within Kubernetes
+	// DNS-1123 label and subdomain length bounds.
+	maxRRSNameLength = 63
+	// rrsHashHexLength is the length of the truncated hex-encoded SHA-256 suffix.
+	rrsHashHexLength = 8
 )
 
-// invalidCharsRegex is a regular expression that matches one or more consecutive characters
-// that are not a lowercase letter, a number, a hyphen, or a period.
+// invalidCharsRegex matches one or more consecutive characters that were replaced
+// by the legacy ResourceRecordSet name generator.
 var invalidCharsRegex = regexp.MustCompile(`[^a-z0-9-.]+`)
 
-// GetDNSRecordSetName generates a valid DNS ResourceRecordSet name from a record type and a DNS name.
+// nonLabelCharsRegex matches characters not permitted inside a DNS-1123 label.
+var nonLabelCharsRegex = regexp.MustCompile(`[^a-z0-9-]+`)
+
+// nonAlnumRegex matches characters other than lowercase ASCII letters and digits.
+var nonAlnumRegex = regexp.MustCompile(`[^a-z0-9]+`)
+
+// canonicalDNSName normalizes a DNS name to lowercase without a single trailing root dot,
+// preserving leading wildcard prefixes ("*.") and underscore/hyphen distinctions.
+func canonicalDNSName(name string) string {
+	return strings.ToLower(strings.TrimSuffix(name, "."))
+}
+
+// dnsRecordSetHash computes a deterministic 8-hex-character SHA-256 prefix over the
+// canonical record type and DNS name so distinct names (such as wildcard vs apex or
+// underscore vs hyphen) never collapse to the same ResourceRecordSet name.
+func dnsRecordSetHash(recordType, name string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(recordType) + "\x00" + canonicalDNSName(name)))
+	return hex.EncodeToString(sum[:])[:rrsHashHexLength]
+}
+
+// GetDNSRecordSetName generates a collision-safe, valid Kubernetes DNS-1123 ResourceRecordSet
+// name (at most 63 characters) from a record type and a DNS name.
 //
-// Cloud DNS providers often have strict validation rules for ResourceRecordSet names
-// (e.g., must match regex "[^a-z0-9-.]+").
-// This function transforms a Gardener DNS record name into a compliant format by applying several rules.
-//
-// The transformations are:
-//  1. The lowercase record type is prepended to the name, followed by a hyphen.
-//  2. A leading wildcard prefix "*." is trimmed from the DNS name.
-//  3. Any invalid characters (like the underscore in "_acme-challenge") are replaced with a hyphen.
-//
-// For example:
-//   - ("A", "mydns.org") -> "a-mydns.org"
-//   - ("TXT", "*.wildcard.org") -> "txt-wildcard.org"
-//   - ("TXT", "_acme-challenge.mydns.org") -> "txt--acme-challenge.mydns.org"
-//
-// Note: Since this transformation can cause different inputs to map to the same output,
-// the caller is responsible for handling potential name collisions.
+// The generated name has the form "<lowercase-type>-<sanitized-name>-<sha256[:8]>", where the
+// hash input is "<lowercase-type>\x00<lowercase-name-without-trailing-dot>". This preserves
+// the distinction between wildcard ("*.example.com") and apex ("example.com") records as well
+// as underscore ("_acme-challenge.example.com") and hyphen ("-acme-challenge.example.com")
+// records while keeping the object name readable and bounded in length.
 func GetDNSRecordSetName(recordType string, name string) string {
+	hash := dnsRecordSetHash(recordType, name)
+
+	sanitizedType := nonAlnumRegex.ReplaceAllString(strings.ToLower(recordType), "")
+	trimmedName := strings.TrimPrefix(canonicalDNSName(name), "*.")
+
+	rawLabels := strings.Split(trimmedName, ".")
+	sanitizedLabels := make([]string, 0, len(rawLabels))
+	for _, rawLabel := range rawLabels {
+		label := nonLabelCharsRegex.ReplaceAllString(rawLabel, "-")
+		label = strings.Trim(label, "-")
+		if label != "" {
+			sanitizedLabels = append(sanitizedLabels, label)
+		}
+	}
+	sanitizedName := strings.Join(sanitizedLabels, ".")
+
+	var prefix string
+	switch {
+	case sanitizedType != "" && sanitizedName != "":
+		prefix = sanitizedType + "-" + sanitizedName
+	case sanitizedType != "":
+		prefix = sanitizedType
+	case sanitizedName != "":
+		prefix = sanitizedName
+	default:
+		prefix = "rrs"
+	}
+
+	maxPrefixLen := maxRRSNameLength - 1 - rrsHashHexLength
+	if len(prefix) > maxPrefixLen {
+		prefix = prefix[:maxPrefixLen]
+	}
+	prefix = strings.TrimRight(prefix, "-.")
+	if prefix == "" {
+		prefix = "rrs"
+	}
+
+	return prefix + "-" + hash
+}
+
+// legacyDNSRecordSetName generates the unhashed ResourceRecordSet name produced by
+// earlier versions of the extension. It is retained only to adopt and clean up
+// pre-existing ResourceRecordSet objects whose spec matches the DNSRecord.
+func legacyDNSRecordSetName(recordType string, name string) string {
 	objName := fmt.Sprintf("%s-%s", recordType, strings.TrimPrefix(name, "*."))
 	return invalidCharsRegex.ReplaceAllString(strings.ToLower(objName), "-")
 }

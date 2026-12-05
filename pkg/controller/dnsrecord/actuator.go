@@ -17,6 +17,7 @@ package dnsrecord
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -38,6 +40,7 @@ import (
 	globalnetworkingv1 "github.com/googlecloudplatform/google-distributed-cloud-apis/pkg/apis/public/global/networking/v1"
 
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
+	"github.com/gardener/gardener-extension-provider-gdc/pkg/cloudprofile"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc"
 )
 
@@ -65,42 +68,41 @@ func NewActuator(mgr manager.Manager) dnsrecord.Actuator {
 }
 
 // Reconcile reconciles the DNSRecord.
-func (a *actuator) Reconcile(ctx context.Context, log logr.Logger, dns *extensionsv1alpha1.DNSRecord, _ *extensionscontroller.Cluster) error {
-	orgClusterCfg, err := gdc.GetGDCHConfigFromSecretReference(ctx, a.client, dns.Spec.SecretRef)
+func (a *actuator) Reconcile(ctx context.Context, log logr.Logger, dns *extensionsv1alpha1.DNSRecord, cluster *extensionscontroller.Cluster) error {
+	orgClusterCfg, err := a.resolveOrgClusterConfig(ctx, dns, cluster)
 	if err != nil {
 		return err
 	}
 
-	gdcclient, projectID, err := a.getClientAndProject(ctx, a.client, orgClusterCfg, dns.Spec.SecretRef, a.client.Scheme())
+	gdcClient, projectID, err := a.getClientAndProject(ctx, a.client, orgClusterCfg, dns.Spec.SecretRef, a.client.Scheme())
 	if err != nil {
 		return fmt.Errorf("failed to get gdcclient and project: %w", err)
 	}
-	// Determine DNS managed zone
-	managedZone, err := getZone(ctx, log, dns, gdcclient, projectID)
-	log.Info("Creating or updating DNS recordset", "managedZone", managedZone, "dnsName", dns.Spec.Name, "type", dns.Spec.RecordType, "rrdatas", dns.Spec.Values, "dnsrecord", gdc.ObjectName(dns))
 
+	// Determine DNS managed zone
+	managedZone, err := getZone(ctx, log, dns, gdcClient, projectID)
 	if err != nil {
 		return fmt.Errorf("failed to get dns zone list for project %s: %w", projectID, err)
 	}
+	log.Info("Creating or updating DNS recordset", "managedZone", managedZone, "dnsName", dns.Spec.Name, "type", dns.Spec.RecordType, "rrdatas", dns.Spec.Values, "dnsrecord", gdc.ObjectName(dns))
 
-	return createOrUpdateRRS(ctx, gdcclient, dns, managedZone, projectID)
+	return createOrUpdateRRS(ctx, gdcClient, dns, managedZone, projectID)
 }
 
 // Delete deletes the DNSRecord.
-func (a *actuator) Delete(ctx context.Context, log logr.Logger, dns *extensionsv1alpha1.DNSRecord, _ *extensionscontroller.Cluster) error {
-	orgClusterCfg, err := gdc.GetGDCHConfigFromSecretReference(ctx, a.client, dns.Spec.SecretRef)
+func (a *actuator) Delete(ctx context.Context, log logr.Logger, dns *extensionsv1alpha1.DNSRecord, cluster *extensionscontroller.Cluster) error {
+	orgClusterCfg, err := a.resolveOrgClusterConfig(ctx, dns, cluster)
 	if err != nil {
 		return err
 	}
 
-	gdcclient, projectID, err := a.getClientAndProject(ctx, a.client, orgClusterCfg, dns.Spec.SecretRef, a.client.Scheme())
+	gdcClient, projectID, err := a.getClientAndProject(ctx, a.client, orgClusterCfg, dns.Spec.SecretRef, a.client.Scheme())
 	if err != nil {
 		return fmt.Errorf("failed to get gdcclient and project: %w", err)
 	}
 
 	log.Info("Delete DNS recordset", "dnsName", dns.Spec.Name, "type", dns.Spec.RecordType, "rrdatas", dns.Spec.Values, "dnsrecord", gdc.ObjectName(dns))
-	dnsRecodSetName := GetDNSRecordSetName(string(dns.Spec.RecordType), dns.Spec.Name)
-	return deleteRRS(ctx, gdcclient, dnsRecodSetName, projectID)
+	return deleteRRS(ctx, log, gdcClient, dns, projectID)
 }
 
 // ForceDelete deletes the DNSRecord.
@@ -118,29 +120,74 @@ func (a *actuator) Migrate(ctx context.Context, log logr.Logger, dns *extensions
 	return a.Reconcile(ctx, log, dns, cluster)
 }
 
-func getZone(ctx context.Context, log logr.Logger, dns *extensionsv1alpha1.DNSRecord, gdcclient client.Client, project string) (string, error) {
+// resolveOrgClusterConfig resolves the GDC global API endpoint and CA trust root.
+// For Shoot DNSRecords backed by a GDC CloudProfile, it uses the operator-managed
+// CloudProfile OrgConfig instead of trusting gdch-config from the tenant-editable
+// DNS secret. For non-shoot DNSRecords (or shoots on a different cloud provider),
+// it reads gdch-config from dns.Spec.SecretRef and strictly validates the URL and CA.
+func (a *actuator) resolveOrgClusterConfig(ctx context.Context, dns *extensionsv1alpha1.DNSRecord, cluster *extensionscontroller.Cluster) (*gdcclient.OrgClusterConfig, error) {
+	if cluster != nil && cluster.CloudProfile != nil && (cluster.CloudProfile.Spec.Type == "" || cluster.CloudProfile.Spec.Type == gdc.Type) {
+		if cluster.CloudProfile.Spec.ProviderConfig == nil || len(cluster.CloudProfile.Spec.ProviderConfig.Raw) == 0 {
+			return nil, fmt.Errorf("cloud profile providerConfig is not set")
+		}
+		cp, err := cloudprofile.GetFromCluster(cluster, a.decoder)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get cloud profile from cluster: %w", err)
+		}
+		if cp.OrgConfig == nil {
+			return nil, fmt.Errorf("cloud profile orgConfig is not set")
+		}
+		orgClusterCfg := &gdcclient.OrgClusterConfig{
+			OrgClusterURL: cp.OrgConfig.GlobalManagementAPI,
+			CAData:        cp.OrgConfig.CAData,
+		}
+		if err := validateOrgClusterConfig(orgClusterCfg); err != nil {
+			return nil, fmt.Errorf("invalid cloud profile orgConfig: %w", err)
+		}
+		return orgClusterCfg, nil
+	}
+
+	orgClusterCfg, err := gdc.GetGDCHConfigFromSecretReference(ctx, a.client, dns.Spec.SecretRef)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateOrgClusterConfig(orgClusterCfg); err != nil {
+		return nil, fmt.Errorf("invalid gdch-config in secret %s/%s: %w", dns.Spec.SecretRef.Namespace, dns.Spec.SecretRef.Name, err)
+	}
+	return orgClusterCfg, nil
+}
+
+func knownZone(dns *extensionsv1alpha1.DNSRecord) string {
 	switch {
 	case dns.Spec.Zone != nil && *dns.Spec.Zone != "":
-		return *dns.Spec.Zone, nil
+		return *dns.Spec.Zone
 	case dns.Status.Zone != nil && *dns.Status.Zone != "":
-		return *dns.Status.Zone, nil
+		return *dns.Status.Zone
 	default:
-		// The zone is not specified in the resource status or spec. Try to determine the zone by
-		// getting all managed zones of the account and searching for the longest zone name that is a suffix of dns.spec.Name
-		zones, err := getManagedDNSZones(ctx, gdcclient, project)
-		if err != nil {
-			return "", &reconcilerutils.RequeueAfterError{
-				Cause:        fmt.Errorf("could not get DNS managed zones: %+v", err),
-				RequeueAfter: requeueAfterOnProviderError,
-			}
-		}
-		log.Info("Got DNS managed zones", "zones", zones, "dnsrecord", gdc.ObjectName(dns))
-		zone := findZoneWithLongestSuffix(zones, dns.Spec.Name)
-		if zone == "" {
-			return "", fmt.Errorf("could not find DNS managed zone for name %s in zones %s", dns.Spec.Name, zones)
-		}
+		return ""
+	}
+}
+
+func getZone(ctx context.Context, log logr.Logger, dns *extensionsv1alpha1.DNSRecord, gdcclient client.Client, project string) (string, error) {
+	if zone := knownZone(dns); zone != "" {
 		return zone, nil
 	}
+
+	// The zone is not specified in the resource status or spec. Try to determine the zone by
+	// getting all managed zones of the account and searching for the longest zone name that is a suffix of dns.spec.Name
+	zones, err := getManagedDNSZones(ctx, gdcclient, project)
+	if err != nil {
+		return "", &reconcilerutils.RequeueAfterError{
+			Cause:        fmt.Errorf("could not get DNS managed zones: %+v", err),
+			RequeueAfter: requeueAfterOnProviderError,
+		}
+	}
+	log.Info("Got DNS managed zones", "zones", zones, "dnsrecord", gdc.ObjectName(dns))
+	zone := findZoneWithLongestSuffix(zones, dns.Spec.Name)
+	if zone == "" {
+		return "", fmt.Errorf("could not find DNS managed zone for name %s in zones %s", dns.Spec.Name, zones)
+	}
+	return zone, nil
 }
 
 func getManagedDNSZones(ctx context.Context, gdcclient client.Client, project string) (map[string]string, error) {
@@ -175,20 +222,34 @@ func normalizeZoneName(zoneName string) string {
 	return zoneName
 }
 
-// matchesDomain returns true if the given domain matches (is a subdomain) of the given name, false otherwise.
+// matchesDomain returns true if the given name matches or is a subdomain of the given domain.
 func matchesDomain(name, domain string) bool {
-	// Check if 'name' is an exact match or ends with the extracted domain
-	return name == domain || strings.HasSuffix(name, "."+domain)
+	canonName := canonicalDNSName(name)
+	canonDomain := canonicalDNSName(domain)
+	if canonDomain == "" {
+		return false
+	}
+	return canonName == canonDomain || strings.HasSuffix(canonName, "."+canonDomain)
 }
 
-// findZoneWithLongestSuffix returns longest zone from the given zones map that is matched by the given name.
+// findZoneWithLongestSuffix returns the zone ID from the given zones map whose domain is the
+// longest suffix matched by name. Equal-length ties are broken deterministically by sorting
+// zone IDs in lexicographical order.
 // If the given name doesn't match any of the zone domains in the given zones map, an empty string is returned.
 func findZoneWithLongestSuffix(zones map[string]string, name string) string {
-	longestDNSDomain := ""
+	zoneIDs := make([]string, 0, len(zones))
+	for zoneID := range zones {
+		zoneIDs = append(zoneIDs, zoneID)
+	}
+	sort.Strings(zoneIDs)
+
+	longestDNSDomainLen := 0
 	zoneWithLongestDomainSuffix := ""
-	for zoneID, dnsDomain := range zones {
-		if matchesDomain(name, dnsDomain) && len(dnsDomain) > len(longestDNSDomain) {
-			longestDNSDomain = dnsDomain
+	for _, zoneID := range zoneIDs {
+		dnsDomain := zones[zoneID]
+		canonDomain := canonicalDNSName(dnsDomain)
+		if matchesDomain(name, dnsDomain) && len(canonDomain) > longestDNSDomainLen {
+			longestDNSDomainLen = len(canonDomain)
 			zoneWithLongestDomainSuffix = zoneID
 		}
 	}
@@ -199,14 +260,57 @@ func findZoneWithLongestSuffix(zones map[string]string, name string) string {
 	return zoneWithLongestDomainSuffix
 }
 
+func resolveTTLSeconds(specTTL *int64) uint32 {
+	if specTTL == nil || *specTTL <= 0 {
+		return uint32(DNSDefaultTTL)
+	}
+	if *specTTL > dnsMaxTTL {
+		return uint32(dnsMaxTTL)
+	}
+	return uint32(*specTTL) // #nosec G115 -- value is bounded in [1, dnsMaxTTL], which fits in uint32
+}
+
+func matchesResourceRecordSet(rrs *globalnetworkingv1.ResourceRecordSet, dnsName, recordType, managedZone string) bool {
+	if canonicalDNSName(rrs.Spec.Name) != canonicalDNSName(dnsName) {
+		return false
+	}
+	if !strings.EqualFold(rrs.Spec.Type, recordType) {
+		return false
+	}
+	if managedZone != "" && rrs.Spec.DNSZone != managedZone {
+		return false
+	}
+	return true
+}
+
 func createOrUpdateRRS(ctx context.Context, gdcclient client.Client, dns *extensionsv1alpha1.DNSRecord, managedZone, projectID string) error {
 	recordType := string(dns.Spec.RecordType)
-	dnsRecodSetName := GetDNSRecordSetName(recordType, dns.Spec.Name)
-	ttl := uint32(DNSDefaultTTL)
+	hashedName := GetDNSRecordSetName(recordType, dns.Spec.Name)
+	legacyName := legacyDNSRecordSetName(recordType, dns.Spec.Name)
+	targetName := hashedName
 
+	// Preserve existing pre-upgrade ResourceRecordSets when their spec matches this DNSRecord.
+	// If a legacy ResourceRecordSet exists for a different record (e.g., apex vs wildcard),
+	// leave it untouched and use the collision-safe hashed name.
+	if legacyName != hashedName && len(validation.IsDNS1123Subdomain(legacyName)) == 0 {
+		legacyRRS := &globalnetworkingv1.ResourceRecordSet{}
+		err := gdcclient.Get(ctx, client.ObjectKey{Namespace: projectID, Name: legacyName}, legacyRRS)
+		if err == nil {
+			if matchesResourceRecordSet(legacyRRS, dns.Spec.Name, recordType, managedZone) {
+				targetName = legacyName
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return &reconcilerutils.RequeueAfterError{
+				Cause:        fmt.Errorf("could not check legacy DNS recordset %s in project %s: %+v", legacyName, projectID, err),
+				RequeueAfter: requeueAfterOnProviderError,
+			}
+		}
+	}
+
+	ttl := resolveTTLSeconds(dns.Spec.TTL)
 	recordSet := &globalnetworkingv1.ResourceRecordSet{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      dnsRecodSetName,
+			Name:      targetName,
 			Namespace: projectID,
 		},
 	}
@@ -219,6 +323,17 @@ func createOrUpdateRRS(ctx context.Context, gdcclient client.Client, dns *extens
 		DNSZone:    managedZone,
 	}
 	if _, err := controllerutil.CreateOrUpdate(ctx, gdcclient, recordSet, func() error {
+		// Fail closed if an existing ResourceRecordSet belongs to a different DNS record or zone.
+		if recordSet.ResourceVersion != "" || recordSet.UID != "" || recordSet.Spec.Name != "" || recordSet.Spec.Type != "" || recordSet.Spec.DNSZone != "" {
+			if !matchesResourceRecordSet(recordSet, dns.Spec.Name, recordType, managedZone) {
+				return fmt.Errorf(
+					"existing ResourceRecordSet %s/%s belongs to (name=%q, type=%q, zone=%q), refusing to overwrite with (name=%q, type=%q, zone=%q)",
+					projectID, targetName,
+					recordSet.Spec.Name, recordSet.Spec.Type, recordSet.Spec.DNSZone,
+					dns.Spec.Name, recordType, managedZone,
+				)
+			}
+		}
 		recordSet.Spec = resourceRecordSetSpec
 		return nil
 	}); err != nil {
@@ -230,17 +345,76 @@ func createOrUpdateRRS(ctx context.Context, gdcclient client.Client, dns *extens
 	return nil
 }
 
-func deleteRRS(ctx context.Context, gdcclient client.Client, dnsRecodSetName, projectID string) error {
-	recordSet := &globalnetworkingv1.ResourceRecordSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      dnsRecodSetName,
-			Namespace: projectID,
-		},
+func deleteRRS(ctx context.Context, log logr.Logger, gdcclient client.Client, dns *extensionsv1alpha1.DNSRecord, projectID string) error {
+	recordType := string(dns.Spec.RecordType)
+	expectedZone := knownZone(dns)
+	hashedName := GetDNSRecordSetName(recordType, dns.Spec.Name)
+
+	if err := deleteMatchingRRS(ctx, log, gdcclient, projectID, hashedName, dns.Spec.Name, recordType, expectedZone, true); err != nil {
+		return err
 	}
 
-	if err := gdcclient.Delete(ctx, recordSet); err != nil && !apierrors.IsNotFound(err) {
+	legacyName := legacyDNSRecordSetName(recordType, dns.Spec.Name)
+	if legacyName != hashedName && len(validation.IsDNS1123Subdomain(legacyName)) == 0 {
+		if err := deleteMatchingRRS(ctx, log, gdcclient, projectID, legacyName, dns.Spec.Name, recordType, expectedZone, false); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func deleteMatchingRRS(
+	ctx context.Context,
+	log logr.Logger,
+	gdcclient client.Client,
+	projectID, rrsName, dnsName, recordType, expectedZone string,
+	failOnMismatch bool,
+) error {
+	recordSet := &globalnetworkingv1.ResourceRecordSet{}
+	key := client.ObjectKey{
+		Name:      rrsName,
+		Namespace: projectID,
+	}
+	if err := gdcclient.Get(ctx, key, recordSet); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		return &reconcilerutils.RequeueAfterError{
-			Cause:        fmt.Errorf("could not delete DNS recordset with name %s: in project %s: %+v", dnsRecodSetName, projectID, err),
+			Cause:        fmt.Errorf("could not get DNS recordset with name %s in project %s: %+v", rrsName, projectID, err),
+			RequeueAfter: requeueAfterOnProviderError,
+		}
+	}
+
+	if !matchesResourceRecordSet(recordSet, dnsName, recordType, expectedZone) {
+		if failOnMismatch {
+			return fmt.Errorf(
+				"refusing to delete ResourceRecordSet %s/%s: existing record (name=%q, type=%q, zone=%q) does not match DNSRecord (name=%q, type=%q, zone=%q)",
+				projectID, rrsName,
+				recordSet.Spec.Name, recordSet.Spec.Type, recordSet.Spec.DNSZone,
+				dnsName, recordType, expectedZone,
+			)
+		}
+		log.Info(
+			"Skipping deletion of legacy ResourceRecordSet belonging to a different record",
+			"resourceRecordSet", rrsName,
+			"project", projectID,
+			"existingName", recordSet.Spec.Name,
+			"existingType", recordSet.Spec.Type,
+			"existingZone", recordSet.Spec.DNSZone,
+			"dnsName", dnsName,
+			"recordType", recordType,
+		)
+		return nil
+	}
+
+	deleteOpts := []client.DeleteOption{}
+	if recordSet.UID != "" {
+		deleteOpts = append(deleteOpts, client.Preconditions{UID: &recordSet.UID})
+	}
+	if err := gdcclient.Delete(ctx, recordSet, deleteOpts...); err != nil && !apierrors.IsNotFound(err) {
+		return &reconcilerutils.RequeueAfterError{
+			Cause:        fmt.Errorf("could not delete DNS recordset with name %s in project %s: %+v", rrsName, projectID, err),
 			RequeueAfter: requeueAfterOnProviderError,
 		}
 	}
@@ -251,6 +425,10 @@ func deleteRRS(ctx context.Context, gdcclient client.Client, dnsRecodSetName, pr
 func getDNSClientAndProject(ctx context.Context, c client.Client, orgClusterCfg *gdcclient.OrgClusterConfig, sr corev1.SecretReference, scheme *runtime.Scheme) (client.Client, string, error) {
 	serviceAccount, err := gdc.GetServiceAccountFromSecretReference(ctx, c, sr)
 	if err != nil {
+		return nil, "", err
+	}
+
+	if err := validateEndpointURL("service account token_uri", serviceAccount.TokenURI); err != nil {
 		return nil, "", err
 	}
 
