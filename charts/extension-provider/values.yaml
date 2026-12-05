@@ -13,8 +13,9 @@
 # limitations under the License.
 
 image:
-  repository: 10.200.9.2:10443/library/private-cloud-devel/gardener-extension-provider-gdch/extension-provider-image
-  tag: v1
+  repository: europe-docker.pkg.dev/gardener-project/releases/gardener/gardener-gdc-ci/gardener-extension-provider-gdch
+  # Pin to an immutable SHA256 digest when deploying (for example: "v0.5.7@sha256:<digest>" or "sha256:<digest>").
+  tag: image-tag
   pullPolicy: IfNotPresent
 
 replicaCount: 1
@@ -78,16 +79,14 @@ gardener:
   runtimeCluster:
     enabled: false
 
+# Operators must pin landscape-specific overrides (such as CSI images) with
+# immutable SHA256 digests using either "<tag>@sha256:<digest>" or "sha256:<digest>".
 # imageVectorOverwrite: |
 #   images:
-#   - name: pause-container
-#     sourceRepository: github.com/kubernetes/kubernetes/blob/master/build/pause/Dockerfile
-#     repository: gcr.io/google_containers/pause-amd64
-#     tag: "3.0"
-#     version: 1.11.x
-#   - name: pause-container
-#     sourceRepository: github.com/kubernetes/kubernetes/blob/master/build/pause/Dockerfile
-#     repository: gcr.io/google_containers/pause-amd64
-#     tag: "3.1"
-#     version: ">= 1.12"
+#   - name: csi-driver
+#     repository: registry.example.com/gardener/csi-driver
+#     tag: "v1.0.0@sha256:<64-hex-digest>"
+#   - name: csi-provisioner
+#     repository: registry.example.com/gardener/origin-csi-external-provisioner
+#     tag: "sha256:<64-hex-digest>"
 #   ...

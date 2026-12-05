@@ -15,9 +15,9 @@
 socketPath: /csi/csi.sock
 topologyKey:
 images:
-  csi-driver: 10.200.9.2:10443/library/private-cloud-devel/gardener/kubevirt-csi-driver:v1
-  csi-node-driver-registrar: 10.200.9.2:10443/library/private-cloud-devel/gardener/origin-csi-node-driver-registrar:latest
-  csi-liveness-probe: 10.200.9.2:10443/library/private-cloud-devel/gardener/origin-csi-livenessprobe:latest
+  csi-driver: image-repository:image-tag
+  csi-node-driver-registrar: image-repository:image-tag
+  csi-liveness-probe: image-repository:image-tag
 resources:
   driver:
     requests:
