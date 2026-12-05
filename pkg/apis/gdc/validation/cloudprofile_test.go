@@ -437,6 +437,95 @@ func TestValidateCloudProfileConfig_Errors(t *testing.T) {
 			allowedRegions: allowedRegions,
 			wantErrors:     []string{"orgConfig.caData"},
 		},
+		{
+			name: "orgConfig - injection characters in endpoints, registryURL, and caData",
+			cloudProfileConfig: &apisgdc.CloudProfileConfig{
+				MachineImages: []apisgdc.MachineImages{
+					{Name: "img", Versions: []apisgdc.MachineImageVersion{{Version: "1.0", Image: "img", Architecture: ptr.To("amd64")}}},
+				},
+				OrgConfig: &apisgdc.OrgConfig{
+					GlobalManagementAPI: "https://global\ninjected=true",
+					Zones: []*apisgdc.ZoneEndpoints{{
+						Name:              "test-region-1-zone-1",
+						ManagementAPI:     "https://mgmt\"injected",
+						InfrastructureAPI: "https://infra\tinjected",
+					}},
+					RegistryURL: "harbor.example.com\"\n[plugins]",
+					CAData:      "ca-data\n[injected]",
+				},
+			},
+			machineImages: []core.MachineImage{
+				{Name: "img", Versions: []core.MachineImageVersion{{ExpirableVersion: core.ExpirableVersion{Version: "1.0"}}}},
+			},
+			allowedRegions: allowedRegions,
+			wantErrors: []string{
+				"orgConfig.globalManagementAPI",
+				"orgConfig.zones[0].managementAPI",
+				"orgConfig.zones[0].infrastructureAPI",
+				"orgConfig.registryURL",
+				"orgConfig.registryURL",
+				"orgConfig.caData",
+			},
+		},
+		{
+			name: "orgConfig and machineImages - PEM preamble/inter-block injection and orgName/project/flavor injection",
+			cloudProfileConfig: &apisgdc.CloudProfileConfig{
+				MachineImages: []apisgdc.MachineImages{
+					{
+						Name:    "img",
+						Project: "vm-system\ninjected",
+						Versions: []apisgdc.MachineImageVersion{{
+							Version:      "1.0",
+							Image:        "img",
+							Architecture: ptr.To("amd64"),
+							CapabilityFlavors: []apisgdc.MachineImageFlavor{{
+								Image: "flavor\"injected",
+							}},
+						}},
+					},
+				},
+				OrgConfig: &apisgdc.OrgConfig{
+					OrgName: "org\nname",
+					Zones: []*apisgdc.ZoneEndpoints{{
+						Name:              "test-region-1-zone-1",
+						ManagementAPI:     "https://mgmt.example.com",
+						InfrastructureAPI: "https://infra.example.com",
+					}},
+					CAData: "\n[evil]\nkey=val\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+				},
+			},
+			machineImages: []core.MachineImage{
+				{Name: "img", Versions: []core.MachineImageVersion{{ExpirableVersion: core.ExpirableVersion{Version: "1.0"}}}},
+			},
+			allowedRegions: allowedRegions,
+			wantErrors: []string{
+				"machineImages[0].project",
+				"machineImages[0].versions[0].capabilityFlavors[0].image",
+				"orgConfig.orgName",
+				"orgConfig.caData",
+			},
+		},
+		{
+			name: "orgConfig - injection text between PEM certificate blocks",
+			cloudProfileConfig: &apisgdc.CloudProfileConfig{
+				MachineImages: []apisgdc.MachineImages{
+					{Name: "img", Versions: []apisgdc.MachineImageVersion{{Version: "1.0", Image: "img", Architecture: ptr.To("amd64")}}},
+				},
+				OrgConfig: &apisgdc.OrgConfig{
+					Zones: []*apisgdc.ZoneEndpoints{{
+						Name:              "test-region-1-zone-1",
+						ManagementAPI:     "https://mgmt.example.com",
+						InfrastructureAPI: "https://infra.example.com",
+					}},
+					CAData: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n[evil]\nfoo=bar\n-----BEGIN CERTIFICATE-----\nBB==\n-----END CERTIFICATE-----\n",
+				},
+			},
+			machineImages: []core.MachineImage{
+				{Name: "img", Versions: []core.MachineImageVersion{{ExpirableVersion: core.ExpirableVersion{Version: "1.0"}}}},
+			},
+			allowedRegions: allowedRegions,
+			wantErrors:     []string{"orgConfig.caData"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -456,5 +545,20 @@ func TestValidateCloudProfileConfig_Errors(t *testing.T) {
 				t.Errorf("ValidateCloudProfileConfig() mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestValidateSafeCAData_ValidPEMBundle(t *testing.T) {
+	pemBundle := "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nBB==\n-----END CERTIFICATE-----"
+	if errs := validateSafeCAData(pemBundle, field.NewPath("caData")); len(errs) != 0 {
+		t.Fatalf("expected valid PEM bundle to pass, got %v", errs)
+	}
+	malformedPrefix := "-----BEGIN CERTIFICATE-----\n[evil]\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"
+	if errs := validateSafeCAData(malformedPrefix, field.NewPath("caData")); len(errs) == 0 {
+		t.Fatal("expected malformed leading PEM block with injected text to be rejected")
+	}
+	trailingOnEndLine := "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE----- evil\n"
+	if errs := validateSafeCAData(trailingOnEndLine, field.NewPath("caData")); len(errs) == 0 {
+		t.Fatal("expected trailing content on PEM END line to be rejected")
 	}
 }
