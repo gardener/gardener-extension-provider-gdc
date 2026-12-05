@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,6 +35,7 @@ import (
 	"github.com/gardener/gardener/pkg/component/gardener/resourcemanager"
 	"github.com/gardener/gardener/pkg/controllerutils"
 	"github.com/gardener/gardener/pkg/utils"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -48,6 +50,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	"github.com/gardener/gardener-extension-provider-gdc/integration/pkg/kubernetes"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc/v1alpha1"
 
@@ -57,9 +60,11 @@ import (
 )
 
 const (
-	yamlDecoderBufferSize = 4096
-	kindConfigMap         = "ConfigMap"
-	cloudProviderConfig   = "cloud-provider-config"
+	yamlDecoderBufferSize        = 4096
+	kindConfigMap                = "ConfigMap"
+	cloudProviderConfig          = "cloud-provider-config"
+	expectedCSIKeyFileArg        = "--key-file=/var/run/secrets/cloudprovider/serviceaccount.json"
+	expectedCSICloudProviderPath = "/var/run/secrets/cloudprovider"
 )
 
 type controlPlaneTestFixture struct {
@@ -243,7 +248,155 @@ func (f *controlPlaneTestFixture) test(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("ControlPlane is not Succeeded in 5 minutes %v", err)
 		}
+
+		f.assertCSIControllerSeedManifests(ctx, t, sa)
 	})
+}
+
+func (f *controlPlaneTestFixture) assertCSIControllerSeedManifests(ctx context.Context, t *testing.T, saBytes []byte) {
+	t.Helper()
+
+	var parsedSA auth.ServiceAccount
+	if err := json.Unmarshal(saBytes, &parsedSA); err != nil {
+		t.Fatalf("failed to unmarshal service account JSON: %v", err)
+	}
+
+	mr := &resourcesv1alpha1.ManagedResource{}
+	if err := f.vucClient.Get(ctx, client.ObjectKey{
+		Name:      cpactuator.ControlPlaneSeedChartResourceName,
+		Namespace: f.controlPlaneNamespace,
+	}, mr); err != nil {
+		t.Fatalf("failed to get ManagedResource %q: %v", cpactuator.ControlPlaneSeedChartResourceName, err)
+	}
+	if len(mr.Spec.SecretRefs) == 0 {
+		t.Fatalf("ManagedResource %q has no secretRefs", cpactuator.ControlPlaneSeedChartResourceName)
+	}
+
+	var foundKubeconfigSecret, foundCSIDeployment bool
+	for _, ref := range mr.Spec.SecretRefs {
+		secret := &corev1.Secret{}
+		if err := f.vucClient.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: f.controlPlaneNamespace}, secret); err != nil {
+			t.Fatalf("failed to get ManagedResource secret %q: %v", ref.Name, err)
+		}
+
+		for _, data := range secret.Data {
+			objs, err := decodeManagedResourceManifest(data)
+			if err != nil {
+				t.Fatalf("failed to decode ManagedResource secret %q: %v", ref.Name, err)
+			}
+			for _, obj := range objs {
+				switch {
+				case obj.GetKind() == "Secret" && obj.GetName() == "infra-cluster-kubeconfig":
+					foundKubeconfigSecret = true
+					assertInfraClusterKubeconfigSecret(t, obj, &parsedSA)
+				case obj.GetKind() == "Deployment" && obj.GetName() == "kubevirt-csi-controller":
+					foundCSIDeployment = true
+					assertCSIControllerDeployment(t, obj)
+				}
+			}
+		}
+	}
+
+	if !foundKubeconfigSecret {
+		t.Fatalf("ManagedResource %q did not render Secret/infra-cluster-kubeconfig", cpactuator.ControlPlaneSeedChartResourceName)
+	}
+	if !foundCSIDeployment {
+		t.Fatalf("ManagedResource %q did not render Deployment/kubevirt-csi-controller", cpactuator.ControlPlaneSeedChartResourceName)
+	}
+}
+
+func decodeManagedResourceManifest(data []byte) ([]unstructured.Unstructured, error) {
+	var reader io.Reader = bytes.NewReader(data)
+	if bytes.HasPrefix(data, []byte("\x1f\x8b")) {
+		gzReader, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, fmt.Errorf("create gzip reader: %w", err)
+		}
+		defer gzReader.Close()
+		reader = gzReader
+	}
+
+	var objs []unstructured.Unstructured
+	decoder := yaml.NewYAMLOrJSONDecoder(reader, yamlDecoderBufferSize)
+	for {
+		var obj unstructured.Unstructured
+		err := decoder.Decode(&obj)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(obj.Object) == 0 {
+			continue
+		}
+		objs = append(objs, obj)
+	}
+	return objs, nil
+}
+
+func assertInfraClusterKubeconfigSecret(t *testing.T, obj unstructured.Unstructured, sa *auth.ServiceAccount) {
+	t.Helper()
+
+	dataMap, found, err := unstructured.NestedStringMap(obj.Object, "data")
+	if err != nil || !found || len(dataMap) == 0 {
+		t.Fatalf("Secret/infra-cluster-kubeconfig has empty or invalid data (found=%v, err=%v)", found, err)
+	}
+
+	for key, b64Value := range dataMap {
+		rawKC, err := base64.StdEncoding.DecodeString(b64Value)
+		if err != nil {
+			t.Fatalf("Secret/infra-cluster-kubeconfig key %q is not valid base64: %v", key, err)
+		}
+		kc := string(rawKC)
+		if !strings.Contains(kc, expectedCSIKeyFileArg) {
+			t.Errorf("Secret/infra-cluster-kubeconfig key %q missing %q", key, expectedCSIKeyFileArg)
+		}
+		if strings.Contains(kc, "--key-string") {
+			t.Errorf("Secret/infra-cluster-kubeconfig key %q must not contain --key-string", key)
+		}
+		if sa.PrivateKey != "" {
+			if strings.Contains(kc, sa.PrivateKey) || strings.Contains(kc, base64.StdEncoding.EncodeToString([]byte(sa.PrivateKey))) {
+				t.Errorf("Secret/infra-cluster-kubeconfig key %q must not embed private key material", key)
+			}
+		}
+	}
+}
+
+func assertCSIControllerDeployment(t *testing.T, obj unstructured.Unstructured) {
+	t.Helper()
+
+	dep := &appsv1.Deployment{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, dep); err != nil {
+		t.Fatalf("failed to convert Deployment/kubevirt-csi-controller: %v", err)
+	}
+
+	var foundVolume bool
+	for _, vol := range dep.Spec.Template.Spec.Volumes {
+		if vol.Name == "cloudprovider" && vol.Secret != nil && vol.Secret.SecretName == "cloudprovider" {
+			foundVolume = true
+			break
+		}
+	}
+	if !foundVolume {
+		t.Errorf("Deployment/kubevirt-csi-controller missing cloudprovider Secret volume")
+	}
+
+	var foundMount bool
+	for _, ctr := range dep.Spec.Template.Spec.Containers {
+		if ctr.Name != "csi-driver" {
+			continue
+		}
+		for _, vm := range ctr.VolumeMounts {
+			if vm.Name == "cloudprovider" && vm.MountPath == expectedCSICloudProviderPath && vm.ReadOnly {
+				foundMount = true
+				break
+			}
+		}
+	}
+	if !foundMount {
+		t.Errorf("Deployment/kubevirt-csi-controller csi-driver container missing read-only cloudprovider mount at %q", expectedCSICloudProviderPath)
+	}
 }
 
 func (f *controlPlaneTestFixture) deployResourceManagerCRDs(t *testing.T, ctx context.Context) {
