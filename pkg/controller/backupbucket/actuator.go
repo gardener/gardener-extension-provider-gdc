@@ -44,6 +44,7 @@ import (
 
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
+	gdcconstants "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/constants"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/s3"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/admission/validator"
 	apisgdc "github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc"
@@ -482,8 +483,6 @@ func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *e
 		"requestChecksumCalculation": requestChecksumCalculation,
 		"responseChecksumValidation": responseChecksumValidation,
 		"trustedCaCert":              trustedCaCert,
-		"gdch-config":                gdchConfigJSONData,
-		"serviceaccount.json":        serviceAccountJSONData,
 	}
 
 	backupSecretJSONData, err := json.Marshal(backupSecretJSON)
@@ -492,23 +491,25 @@ func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *e
 	}
 
 	// For backward compatibility: package the credentials in two formats.
-	// - `aaa_backup_secret.json`: used by newer backup-restore versions (v0.29.0+).
+	// - `backup_secret.json`: used by newer backup-restore versions (v0.29.0+).
 	// - Flat key-value pairs: retained for compatibility with older versions (e.g., v0.28.0).
-	// This ensures support across clusters running different backup-restore versions.
+	// Organization API credentials (gdch-config and serviceaccount.json) are kept only at the
+	// top level of this seed-side generated secret for BackupEntry deletion, and are stripped by
+	// BackupEntry.GetETCDSecretData before copying into shoot namespaces.
 	// TODO(hkibona) Remove Flat key-value pairs format once it is not longer needed
 	backupSecretData := map[string][]byte{
-		"backup_secret.json":         backupSecretJSONData,
-		"accessKeyID":                accessKeyID,
-		"secretAccessKey":            secretAccessKey,
-		"endpoint":                   []byte(bucketEndpoint),
-		"region":                     []byte(bucketRegion),
-		"requestChecksumCalculation": []byte(requestChecksumCalculation),
-		"responseChecksumValidation": []byte(responseChecksumValidation),
-		"trustedCaCert":              []byte(trustedCaCert),
-		"insecureSkipVerify":         []byte("false"),
-		"s3ForcePathStyle":           []byte("true"),
-		"gdch-config":                gdchConfigJSONData,
-		"serviceaccount.json":        serviceAccountJSONData,
+		gdc.BackupSecretJSONField:            backupSecretJSONData,
+		"accessKeyID":                        accessKeyID,
+		"secretAccessKey":                    secretAccessKey,
+		"endpoint":                           []byte(bucketEndpoint),
+		"region":                             []byte(bucketRegion),
+		"requestChecksumCalculation":         []byte(requestChecksumCalculation),
+		"responseChecksumValidation":         []byte(responseChecksumValidation),
+		"trustedCaCert":                      []byte(trustedCaCert),
+		"insecureSkipVerify":                 []byte("false"),
+		"s3ForcePathStyle":                   []byte("true"),
+		gdcconstants.GDCHConfigJSONField:     gdchConfigJSONData,
+		gdcconstants.ServiceAccountJSONField: serviceAccountJSONData,
 	}
 
 	if _, err := controllerutil.CreateOrUpdate(ctx, a.client, backupSecret, func() error {
