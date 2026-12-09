@@ -839,6 +839,66 @@ func Test_Reconcile_SubnetOwnership(t *testing.T) {
 			},
 		},
 		{
+			name: "unlabelled network subnet below a zonal subnet of somebody else is not deleted when the zone CIDR changes",
+			objects: []client.Object{
+				root(),
+				newGlobalSubnet(zoneSubnet, rootName, otherCIDR, ownedLabels),
+				// Created in the zone itself: GDC records no origin and the parent is not the root subnet.
+				newZonalSubnet(zoneSubnet, "another-parent", otherCIDR, nil, nil),
+				newZonalSubnet(networkSubnet, zoneSubnet, otherCIDR, nil, nil),
+			},
+			wantErrCont: `terminal error: zonal subnet "z-test-infrastructure-zone1" is occupied by another shoot`,
+			verify: func(ctx context.Context, t *testing.T, c client.Client) {
+				if err := c.Get(ctx, client.ObjectKey{Name: networkSubnet, Namespace: testProject}, &ipamv1.Subnet{}); err != nil {
+					t.Errorf("network subnet below the zonal subnet of somebody else is gone: %v", err)
+				}
+				zone := &ipamglobalv1.Subnet{}
+				if err := c.Get(ctx, client.ObjectKey{Name: zoneSubnet, Namespace: testProject}, zone); err != nil {
+					t.Fatalf("zone subnet must not be deleted while the network subnet cannot be removed: %v", err)
+				}
+				if got := ptr.Deref(zone.Spec.IPv4Request.CIDR, ""); got != otherCIDR {
+					t.Errorf("zone subnet CIDR = %q, want it unchanged at %q", got, otherCIDR)
+				}
+			},
+		},
+		{
+			name: "unlabelled network subnet below the copy of the own zone subnet is replaced when the zone CIDR changes",
+			objects: []client.Object{
+				root(),
+				newGlobalSubnet(zoneSubnet, rootName, otherCIDR, ownedLabels),
+				newZonalSubnet(zoneSubnet, rootName, otherCIDR, nil, propagatedAnnotations),
+				newZonalSubnet(networkSubnet, zoneSubnet, otherCIDR, nil, nil),
+			},
+			// The fake API does not make the recreated zone subnet Ready.
+			wantErrCont: `global subnet 'test-project/test-infrastructure-zone1' not ready`,
+			verify: func(ctx context.Context, t *testing.T, c client.Client) {
+				if err := c.Get(ctx, client.ObjectKey{Name: networkSubnet, Namespace: testProject}, &ipamv1.Subnet{}); !apierrors.IsNotFound(err) {
+					t.Errorf("network subnet with the old CIDR must be deleted, get returned: %v", err)
+				}
+				zone := &ipamglobalv1.Subnet{}
+				if err := c.Get(ctx, client.ObjectKey{Name: zoneSubnet, Namespace: testProject}, zone); err != nil {
+					t.Fatalf("failed to get the recreated zone subnet: %v", err)
+				}
+				if got := ptr.Deref(zone.Spec.IPv4Request.CIDR, ""); got != zoneCIDR {
+					t.Errorf("zone subnet CIDR = %q, want it recreated with %q", got, zoneCIDR)
+				}
+			},
+		},
+		{
+			name: "unlabelled network subnet is replaced when the zone CIDR changes and the copy of the zone subnet is gone",
+			objects: []client.Object{
+				root(),
+				newGlobalSubnet(zoneSubnet, rootName, otherCIDR, ownedLabels),
+				newZonalSubnet(networkSubnet, zoneSubnet, otherCIDR, nil, nil),
+			},
+			wantErrCont: `global subnet 'test-project/test-infrastructure-zone1' not ready`,
+			verify: func(ctx context.Context, t *testing.T, c client.Client) {
+				if err := c.Get(ctx, client.ObjectKey{Name: networkSubnet, Namespace: testProject}, &ipamv1.Subnet{}); !apierrors.IsNotFound(err) {
+					t.Errorf("network subnet with the old CIDR must be deleted, get returned: %v", err)
+				}
+			},
+		},
+		{
 			name: "unlabelled subnets below the root subnet are taken over and labelled",
 			objects: []client.Object{
 				root(),

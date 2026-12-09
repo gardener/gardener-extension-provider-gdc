@@ -590,13 +590,22 @@ func reconcileGlobalSubnet(
 		if !ptrutil.Equal(curSubnet.Spec.IPv4Request.CIDR, &subnetCIDR) || curSubnet.Spec.ParentReference.Name != infrastructure.Name {
 			zonalSubnet := "z-" + infrastructure.Name + "-" + *propagationZone
 			zonalClient := zonalKubeClients[*propagationZone]
+			// The network subnet hangs off the copy of the zone subnet that GDC propagates into
+			// the zone. A zonal subnet with that name can also belong to somebody else, so an
+			// unlabelled network subnet below it is only ours if that subnet is our copy.
+			propagatedSubnet := &ipamv1.Subnet{}
+			propagatedExists, err := getSubnet(ctx, zonalClient, serviceAccount.Project, subnetName, propagatedSubnet)
+			if err != nil {
+				return nil, err
+			}
+			networkParentOwned := !propagatedExists || ownsPropagatedSubnet(propagatedSubnet, infrastructure.Name, serviceAccount.Project, true, true)
 			networkSubnet := &ipamv1.Subnet{}
 			exists, err := getSubnet(ctx, zonalClient, serviceAccount.Project, zonalSubnet, networkSubnet)
 			if err != nil {
 				return nil, err
 			}
 			if exists {
-				if !ownsChildSubnet(networkSubnet.Labels, networkSubnet.Spec.ParentReference, infraUID, subnetName, serviceAccount.Project, true) {
+				if !ownsChildSubnet(networkSubnet.Labels, networkSubnet.Spec.ParentReference, infraUID, subnetName, serviceAccount.Project, networkParentOwned) {
 					return nil, fmt.Errorf("terminal error: zonal subnet %q is occupied by another shoot. Please use a different shoot name to fix", zonalSubnet)
 				}
 				if err := deleteZonalSubnet(ctx, zonalClient, serviceAccount.Project, zonalSubnet); err != nil {
