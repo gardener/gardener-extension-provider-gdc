@@ -15,7 +15,7 @@
 images:
   - name: cloud-controller-manager
     repository: europe-docker.pkg.dev/gardener-project/releases/gardener/gardener-gdc-ci/cloud-controller-manager-gdch
-    tag: v0.5.7
+    tag: v0.5.7@sha256:9d3e66c0609c343f8584e1f2ad7a9a38441d0142711e16b805c07c39ec1c12d8
     sourceRepository: github.com/GoogleCloudPlatform/cloud-provider-gdc
     labels:
       - name: gardener.cloud/cve-categorisation
@@ -29,7 +29,7 @@ images:
         signing: false
   - name: machine-controller-manager-provider-gdch
     repository: europe-docker.pkg.dev/gardener-project/releases/gardener/gardener-gdc-ci/machine-controller-manager-provider-gdch
-    tag: v0.5.9
+    tag: v0.5.9@sha256:fe61de4db9b5db722e93e8cc186c56242892f527ff139b87b023a9ef9f115c70
     sourceRepository: github.com/gardener/machine-controller-manager-provider-gdc
     labels:
       - name: gardener.cloud/cve-categorisation
@@ -41,18 +41,32 @@ images:
           integrity_requirement: high
           availability_requirement: low
         signing: false
+  # GDC publishes the KubeVirt CSI driver and its sidecars in its system artifact
+  # registry under harbor.org.internal/library/kvcsi. The tags and digests below are
+  # the ones the release pipeline tests. They follow the GDC release: use
+  # imageVectorOverwrite to set the tags and digests of your GDC version
+  # (for example, tag: "v1.2.3@sha256:<digest>" or tag: "sha256:<digest>").
   - name: csi-driver
-    repository: myinstance-sapbtp.org-1.zone1.google.gdch.test/gardener/csi-driver
-    tag: v1
+    repository: harbor.org.internal/library/kvcsi/kvcsi-driver-gdch
+    tag: v0.0.0-gke.48@sha256:6d660cc9767be9614ea110c9f5835ec99511e6e26b18dc9af51c27de5bfe829d
   - name: csi-provisioner
-    repository: myinstance-sapbtp.org-1.zone1.google.gdch.test/gardener/origin-csi-external-provisioner
-    tag: v1
+    repository: harbor.org.internal/library/kvcsi/csi-provisioner
+    tag: v6.0.1-gdcag.14@sha256:1289911cb3b6ce7d2ba26397a972b2e8d008233a115f66957365cfd4731fea5d
   - name: csi-attacher
-    repository: myinstance-sapbtp.org-1.zone1.google.gdch.test/gardener/origin-csi-external-attacher
-    tag: v1
+    repository: harbor.org.internal/library/kvcsi/csi-attacher
+    tag: v4.8.1-gke.45@sha256:c598f5e9b3726ffe34290170944fc712d211a03e2c99ff8cb30ae5666fb1aa1e
+  - name: csi-resizer
+    repository: harbor.org.internal/library/kvcsi/csi-resizer
+    tag: v1.13.2-gke.72@sha256:06e0cd710d954ff1a220ce88210755daf44380d248d4f8558125657dbd2ce95e
+  - name: csi-snapshotter
+    repository: harbor.org.internal/library/kvcsi/csi-snapshotter
+    tag: v8.2.1-gdcag.15@sha256:3917295bf0e3f1030f1a347cce58253f5cbc30301f9e0110f7e51b9d2ceaea14
+  - name: csi-snapshot-controller
+    repository: harbor.org.internal/library/kvcsi/snapshot-controller
+    tag: v8.7.0-gke.3@sha256:9052adb5be40958866936b09959792970a3dd1604f1353557a6c4e0121e4459f
   - name: csi-liveness-probe
-    repository: myinstance-sapbtp.org-1.zone1.google.gdch.test/gardener/origin-csi-livenessprobe
-    tag: v1
+    repository: harbor.org.internal/library/kvcsi/livenessprobe
+    tag: v2.20.0-gke.2@sha256:8e2c4317154dc454cdfa1983ad8a9fb9c19d4eabf26eb4c0bac4a2e31374bedf
   - name: csi-node-driver-registrar
-    repository: myinstance-sapbtp.org-1.zone1.google.gdch.test/gardener/origin-csi-node-driver-registrar
-    tag: v1
+    repository: harbor.org.internal/library/kvcsi/csi-node-driver-registrar
+    tag: v2.13.0-gke.82@sha256:07b7cca837a316b12c1ea166940c9e27a52ee6c69b8c2019292715f7930043af
