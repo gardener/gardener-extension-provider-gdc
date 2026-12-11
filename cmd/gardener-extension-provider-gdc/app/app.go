@@ -34,7 +34,6 @@ import (
 	controllercmd "github.com/gardener/gardener/extensions/pkg/controller/cmd"
 	"github.com/gardener/gardener/extensions/pkg/controller/controlplane/genericactuator"
 	"github.com/gardener/gardener/extensions/pkg/util"
-	extensionswebhook "github.com/gardener/gardener/extensions/pkg/webhook"
 	webhookcmd "github.com/gardener/gardener/extensions/pkg/webhook/cmd"
 	"github.com/gardener/gardener/pkg/client/kubernetes"
 	gardenerhealthz "github.com/gardener/gardener/pkg/healthz"
@@ -227,26 +226,7 @@ func NewControllerManagerCommand(ctx context.Context) *cobra.Command {
 			dnsrecord.DefaultAddOptions.ExtensionClasses = generalOpts.Completed().ExtensionClasses
 			bastion.DefaultAddOptions.ExtensionClasses = generalOpts.Completed().ExtensionClasses
 
-			webhookConfig := webhookOptions.Completed()
-			originalFactory := webhookConfig.Switch.WebhooksFactory
-			webhookConfig.Switch.WebhooksFactory = func(mgr manager.Manager) ([]*extensionswebhook.Webhook, error) {
-				webhooks, err := originalFactory(mgr)
-				if err != nil {
-					return nil, err
-				}
-				var filtered []*extensionswebhook.Webhook
-				for _, wh := range webhooks {
-					// Filter out the dummy webhook created in options.go when CRD webhook is not needed.
-					// The dummy webhook has Name set but Webhook field is nil.
-					if wh != nil && wh.Name == "crd-mutator" && wh.Webhook == nil {
-						continue
-					}
-					filtered = append(filtered, wh)
-				}
-				return filtered, nil
-			}
-
-			shootWebhookConfig, err := webhookConfig.AddToManager(ctx, mgr, nil)
+			shootWebhookConfig, err := webhookOptions.Completed().AddToManager(ctx, mgr, nil)
 			if err != nil {
 				return fmt.Errorf("could not add webhooks to manager: %w", err)
 			}
