@@ -36,6 +36,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/session"
 	awss3 "github.com/aws/aws-sdk-go/service/s3"
 	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
+	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	globalv1 "github.com/googlecloudplatform/google-distributed-cloud-apis/pkg/apis/public/global/object/v1"
 	objectv1 "github.com/googlecloudplatform/google-distributed-cloud-apis/pkg/apis/public/object/v1"
@@ -50,9 +51,11 @@ import (
 
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
+	gdcconstants "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/constants"
 	gdcs3 "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/s3"
 	"github.com/gardener/gardener-extension-provider-gdc/integration/pkg/kubernetes"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc/v1alpha1"
+	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc/storage"
 )
 
@@ -194,6 +197,89 @@ func (f *backupTestFixture) testBackupBucketCreation(t *testing.T, ctx context.C
 		return false
 	}); err != nil {
 		t.Errorf("GDC Bucket %s is not Ready in %d minutes: %v", backupBucketName, int(zonalBucketTimeout.Minutes()), err)
+	}
+
+	// Assert generated backup secret excludes org API credentials from backup_secret.json
+	// and BackupEntry reconciliation strips org API credentials from shoot etcd-backup secret.
+	updatedBackupBucket := &extensionsv1alpha1.BackupBucket{}
+	if err := f.vucClient.Get(ctx, client.ObjectKey{Name: backupBucketName}, updatedBackupBucket); err != nil {
+		t.Fatalf("failed to fetch reconciled BackupBucket %q: %v", backupBucketName, err)
+	}
+	if updatedBackupBucket.Status.GeneratedSecretRef == nil {
+		t.Fatalf("BackupBucket %q status.generatedSecretRef is nil", backupBucketName)
+	}
+	generatedSecret := &corev1.Secret{}
+	if err := f.vucClient.Get(ctx, client.ObjectKey{
+		Namespace: updatedBackupBucket.Status.GeneratedSecretRef.Namespace,
+		Name:      updatedBackupBucket.Status.GeneratedSecretRef.Name,
+	}, generatedSecret); err != nil {
+		t.Fatalf("failed to fetch generated backup secret %s/%s: %v",
+			updatedBackupBucket.Status.GeneratedSecretRef.Namespace, updatedBackupBucket.Status.GeneratedSecretRef.Name, err)
+	}
+	assertBackupSecretJSONHasNoOrgCredentials(t, generatedSecret.Data[gdc.BackupSecretJSONField])
+
+	shootNamespace := "shoot--backup--" + *commitHash
+	shootNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: shootNamespace}}
+	if err := f.vucClient.Create(ctx, shootNS); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("failed to create temporary shoot namespace %q: %v", shootNamespace, err)
+	}
+	t.Cleanup(func() {
+		if err := f.vucClient.Delete(ctx, shootNS); err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("failed to delete temporary shoot namespace %q: %v", shootNamespace, err)
+		}
+	})
+
+	entryName := shootNamespace + "--uid"
+	f.testBackupEntryCreation(t, ctx, entryName, backupBucketName, *updatedBackupBucket.Status.GeneratedSecretRef)
+
+	etcdBackupSecret := &corev1.Secret{}
+	if err := f.vucClient.Get(ctx, client.ObjectKey{
+		Namespace: shootNamespace,
+		Name:      v1beta1constants.BackupSecretName,
+	}, etcdBackupSecret); err != nil {
+		t.Fatalf("failed to fetch shoot etcd-backup secret %s/%s: %v", shootNamespace, v1beta1constants.BackupSecretName, err)
+	}
+	if _, exists := etcdBackupSecret.Data[gdcconstants.ServiceAccountJSONField]; exists {
+		t.Errorf("shoot etcd-backup secret %s/%s must not contain %q", shootNamespace, v1beta1constants.BackupSecretName, gdcconstants.ServiceAccountJSONField)
+	}
+	if _, exists := etcdBackupSecret.Data[gdcconstants.GDCHConfigJSONField]; exists {
+		t.Errorf("shoot etcd-backup secret %s/%s must not contain %q", shootNamespace, v1beta1constants.BackupSecretName, gdcconstants.GDCHConfigJSONField)
+	}
+	for _, requiredKey := range []string{
+		gdc.AccessKeyIDField,
+		gdc.SecretAccessKeyField,
+		"endpoint",
+		"region",
+		"trustedCaCert",
+		gdc.BackupSecretJSONField,
+		v1beta1constants.DataKeyBackupBucketName,
+	} {
+		if len(etcdBackupSecret.Data[requiredKey]) == 0 {
+			t.Errorf("shoot etcd-backup secret %s/%s missing required key %q", shootNamespace, v1beta1constants.BackupSecretName, requiredKey)
+		}
+	}
+	assertBackupSecretJSONHasNoOrgCredentials(t, etcdBackupSecret.Data[gdc.BackupSecretJSONField])
+}
+
+func assertBackupSecretJSONHasNoOrgCredentials(t *testing.T, raw []byte) {
+	t.Helper()
+	if len(raw) == 0 {
+		t.Fatalf("%s is empty", gdc.BackupSecretJSONField)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("failed to unmarshal %s: %v", gdc.BackupSecretJSONField, err)
+	}
+	if _, exists := payload[gdcconstants.ServiceAccountJSONField]; exists {
+		t.Errorf("%s must not contain %q", gdc.BackupSecretJSONField, gdcconstants.ServiceAccountJSONField)
+	}
+	if _, exists := payload[gdcconstants.GDCHConfigJSONField]; exists {
+		t.Errorf("%s must not contain %q", gdc.BackupSecretJSONField, gdcconstants.GDCHConfigJSONField)
+	}
+	for _, requiredKey := range []string{gdc.AccessKeyIDField, gdc.SecretAccessKeyField, "endpoint", "region", "trustedCaCert"} {
+		if v, ok := payload[requiredKey].(string); !ok || v == "" {
+			t.Errorf("%s missing required non-empty key %q", gdc.BackupSecretJSONField, requiredKey)
+		}
 	}
 }
 

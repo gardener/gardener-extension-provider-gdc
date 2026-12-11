@@ -603,6 +603,49 @@ ExecStart=/opt/bin/kubelet --config=/var/lib/kubelet/config/kubelet`),
 
 func (f *extensionProviderWebhookTestFixture) testMutatesETCDMain(t *testing.T, ctx context.Context) {
 	// Arrange
+	// Create a shorter prefix-substring decoy bucket that sorts before the target bucket
+	// to verify exact matching in the webhook.
+	decoyBackupBucket := &extensionsv1alpha1.BackupBucket{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "00-test-backup",
+			Annotations: map[string]string{
+				gdc.FullyQualifiedBucketNameAnnotationKey: "wrong-substring-fq-bucket-name",
+			},
+		},
+		Spec: extensionsv1alpha1.BackupBucketSpec{
+			DefaultSpec: extensionsv1alpha1.DefaultSpec{
+				Type: gdc.Type,
+			},
+			Region: "us-west6",
+			SecretRef: corev1.SecretReference{
+				Name:      "some-secret",
+				Namespace: "some-namespace",
+			},
+		},
+	}
+	if err := f.vucClient.Create(ctx, decoyBackupBucket); err != nil {
+		t.Fatalf("failed to create decoy BackupBucket: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := f.vucClient.Delete(ctx, decoyBackupBucket); err != nil {
+			if !apierrors.IsNotFound(err) {
+				t.Logf("failed to delete decoy BackupBucket: %v", err)
+			}
+		} else {
+			if err := wait.PollUntilContextTimeout(ctx, 5*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+				if err := f.vucClient.Get(ctx, client.ObjectKeyFromObject(decoyBackupBucket), decoyBackupBucket); err != nil {
+					if apierrors.IsNotFound(err) {
+						return true, nil
+					}
+					return false, err
+				}
+				return false, nil
+			}); err != nil {
+				t.Fatalf("error waiting for decoy BackupBucket object to be deleted: %v", err)
+			}
+		}
+	})
+
 	backupBucket := &extensionsv1alpha1.BackupBucket{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "00-test-backup-bucket",
@@ -676,7 +719,7 @@ func (f *extensionProviderWebhookTestFixture) testMutatesETCDMain(t *testing.T, 
 		}
 
 		if err := f.vucClient.Create(ctx, etcd); err != nil {
-			if strings.Contains(err.Error(), "no backup bucket found for seed") {
+			if strings.Contains(err.Error(), "no backup bucket found") || strings.Contains(err.Error(), "no matching backup bucket found") {
 				t.Log("Webhook denied Etcd creation (BackupBucket not in cache yet), retrying...")
 				return false, nil
 			}
@@ -785,6 +828,27 @@ func (f *extensionProviderWebhookTestFixture) testMutatesETCDMain(t *testing.T, 
 		})
 		if err != nil {
 			t.Fatalf("Timeout waiting for Etcd update mutation to preserve storage: %v", err)
+		}
+	})
+
+	t.Run("RejectsNonExactOrEmptyBackupContainer", func(t *testing.T) {
+		latestEtcd := &druidv1alpha1.Etcd{}
+		if err := f.vucClient.Get(ctx, client.ObjectKey{Namespace: f.namespace, Name: etcdName}, latestEtcd); err != nil {
+			t.Fatalf("failed to get latest Etcd: %v", err)
+		}
+
+		substringUpdate := latestEtcd.DeepCopy()
+		substringUpdate.Spec.Backup.Store.Container = ptr.To("00-test-backup-bucket-extra")
+		err := f.vucClient.Update(ctx, substringUpdate, client.DryRunAll)
+		if err == nil || !strings.Contains(err.Error(), "no matching backup bucket found") {
+			t.Errorf("expected substring-only container update to be rejected with no matching backup bucket error, got: %v", err)
+		}
+
+		emptyUpdate := latestEtcd.DeepCopy()
+		emptyUpdate.Spec.Backup.Store.Container = ptr.To("")
+		err = f.vucClient.Update(ctx, emptyUpdate, client.DryRunAll)
+		if err == nil || !strings.Contains(err.Error(), "backup store container is empty") {
+			t.Errorf("expected empty container update to be rejected with empty container error, got: %v", err)
 		}
 	})
 }

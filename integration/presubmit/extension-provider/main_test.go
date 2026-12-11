@@ -38,6 +38,7 @@ import (
 	resourcesv1alpha1 "github.com/gardener/gardener/pkg/apis/resources/v1alpha1"
 	machinev1alpha1 "github.com/gardener/machine-controller-manager/pkg/apis/machine/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	extensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -525,6 +526,9 @@ func createTestFixture(t *testing.T, ctx context.Context, gdcClient *gdcloud.Tes
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("unable to register corev1 scheme %v", err)
 	}
+	if err := authorizationv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("unable to register authorizationv1 scheme %v", err)
+	}
 	if err := appsv1.AddToScheme(scheme); err != nil {
 		t.Fatalf("unable to register appsv1 scheme %v", err)
 	}
@@ -576,6 +580,9 @@ func createTestFixture(t *testing.T, ctx context.Context, gdcClient *gdcloud.Tes
 	}
 	if err := globalv1.AddToScheme(globalSchema); err != nil {
 		t.Fatalf("unable to register globalv1 scheme %v", err)
+	}
+	if err := authorizationv1.AddToScheme(globalSchema); err != nil {
+		t.Fatalf("unable to register authorizationv1 global scheme %v", err)
 	}
 	globalClient, err := gdc.GetGlobalClient(gdcClient, globalSchema)
 	if err != nil {

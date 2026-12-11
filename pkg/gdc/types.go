@@ -28,6 +28,9 @@ const (
 	// SecretAccessKeyField is the field in a secret where the secret access key is stored.
 	SecretAccessKeyField = "secretAccessKey"
 
+	// BackupSecretJSONField is the field in a backup secret where the JSON-encoded S3 configuration is stored.
+	BackupSecretJSONField = "backup_secret.json"
+
 	// CloudControllerManagerName is a constant for the name of the CloudController deployed by the worker controller.
 	CloudControllerManagerName = "cloud-controller-manager"
 
