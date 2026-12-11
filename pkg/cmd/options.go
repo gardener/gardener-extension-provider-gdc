@@ -30,7 +30,6 @@ import (
 	extensioncontrolplanewebhook "github.com/gardener/gardener/extensions/pkg/webhook/controlplane"
 	extensionshootwebhook "github.com/gardener/gardener/extensions/pkg/webhook/shoot"
 
-	crdwebhook "github.com/gardener/gardener-extension-provider-gdc/pkg/webhook/crd"
 	daemonsetwebhook "github.com/gardener/gardener-extension-provider-gdc/pkg/webhook/daemonset"
 
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/controller/backupbucket"
@@ -78,6 +77,5 @@ func WebhookSwitchOptions(configOptions *ConfigOptions) *webhookcmd.SwitchOption
 		webhookcmd.Switch(backupproviderwebhook.WebhookName, backupproviderwebhook.New),
 		webhookcmd.Switch(shootservicewebhook.WebhookName, shootservicewebhook.AddToManager),
 		webhookcmd.Switch(daemonsetwebhook.WebhookName, daemonsetwebhook.New),
-		webhookcmd.Switch(crdwebhook.WebhookName, crdwebhook.New),
 	)
 }
