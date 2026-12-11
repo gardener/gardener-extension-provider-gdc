@@ -382,7 +382,7 @@ func Test_Reconcile_Success(t *testing.T) {
 				},
 				Data: map[string]string{},
 			},
-			cluster: gdcfake.CreateClusterWithCloudProfile(),
+			cluster: createClusterWithAllowedParentProjects("platform"),
 			expectedSubnet: &ipamglobalv1.Subnet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-infrastructure",
@@ -481,7 +481,7 @@ func Test_Reconcile_Success(t *testing.T) {
 				},
 				Data: map[string]string{},
 			},
-			cluster: gdcfake.CreateClusterWithCloudProfile(),
+			cluster: createClusterWithAllowedParentProjects("platform"),
 			expectedSubnet: &ipamglobalv1.Subnet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-infrastructure",
@@ -579,7 +579,7 @@ func Test_Reconcile_Success(t *testing.T) {
 				},
 				Data: map[string]string{},
 			},
-			cluster: gdcfake.CreateClusterWithCloudProfile(),
+			cluster: createClusterWithAllowedParentProjects("platform"),
 			expectedSubnet: &ipamglobalv1.Subnet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-infrastructure",
@@ -798,7 +798,7 @@ func Test_Reconcile_Success(t *testing.T) {
 				},
 				Data: map[string]string{},
 			},
-			cluster: gdcfake.CreateClusterWithCloudProfile(),
+			cluster: createClusterWithAllowedParentProjects("platform"),
 			expectedSubnet: &ipamglobalv1.Subnet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-infrastructure",
@@ -902,7 +902,7 @@ func Test_Reconcile_Success(t *testing.T) {
 				},
 				Data: map[string]string{},
 			},
-			cluster: gdcfake.CreateClusterWithCloudProfile(),
+			cluster: createClusterWithAllowedParentProjects("platform"),
 			expectedSubnet: &ipamglobalv1.Subnet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-infrastructure",
@@ -1026,7 +1026,7 @@ func Test_Reconcile_Success(t *testing.T) {
 				},
 				Data: map[string]string{},
 			},
-			cluster: gdcfake.CreateClusterWithCloudProfile(),
+			cluster: createClusterWithAllowedParentProjects("platform"),
 			expectedSubnet: &ipamglobalv1.Subnet{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-infrastructure",
@@ -1228,7 +1228,7 @@ func Test_Reconcile_Multizone_Success(t *testing.T) {
 				Data: map[string]string{},
 			},
 			expectedEgressCIDRs: []string{"136.125.35.138/32", "136.125.35.139/32"},
-			cluster:             gdcfake.CreateClusterWithCloudProfile(),
+			cluster:             createClusterWithAllowedParentProjects("platform"),
 		},
 	}
 	for _, tt := range tests {
@@ -2050,7 +2050,7 @@ func Test_Reconcile_Error(t *testing.T) {
 					},
 				},
 			},
-			cluster:     gdcfake.CreateClusterWithCloudProfile(),
+			cluster:     createClusterWithAllowedParentProjects("platform"),
 			wantErrCont: "terminal error: global root subnet is occupied by another shoot",
 		},
 		{
@@ -2071,7 +2071,7 @@ func Test_Reconcile_Error(t *testing.T) {
 					},
 				},
 			},
-			cluster:     gdcfake.CreateClusterWithCloudProfile(),
+			cluster:     createClusterWithAllowedParentProjects("platform"),
 			wantErrCont: "already exists and belongs to an older legacy shoot",
 		},
 		{
@@ -2093,8 +2093,79 @@ func Test_Reconcile_Error(t *testing.T) {
 					},
 				},
 			},
-			cluster:     gdcfake.CreateClusterWithCloudProfile(),
+			cluster:     createClusterWithAllowedParentProjects("platform"),
 			wantErrCont: "root subnet \"test-infrastructure\" already exists without an IPv4 request or parent reference",
+		},
+		{
+			name:        "Reconcile error - disallowed cross-project legacy parentSubnetProject",
+			infra:       baseInfra.DeepCopy(),
+			objects:     []client.Object{secret},
+			cluster:     gdcfake.CreateClusterWithCloudProfile(),
+			wantErrCont: `parent subnet project "platform" is not allowed`,
+		},
+		{
+			name: "Reconcile error - disallowed cross-project parentReference namespace",
+			infra: func() *extensionsv1alpha1.Infrastructure {
+				i := baseInfra.DeepCopy()
+				i.Spec.ProviderConfig = &runtime.RawExtension{
+					Raw: encode(&v1alpha1.InfrastructureConfig{
+						TypeMeta: metav1.TypeMeta{
+							APIVersion: v1alpha1.SchemeGroupVersion.String(),
+							Kind:       "InfrastructureConfig",
+						},
+						Networks: v1alpha1.NetworkConfig{
+							ParentReference: &v1alpha1.SubnetReference{
+								Name:      "victim-parent",
+								Namespace: ptr.To("victim-project"),
+								Type:      v1alpha1.SingleSubnet,
+							},
+							NodeCIDR: "10.0.212.1/29",
+							Zones:    []v1alpha1.Zone{{Name: "zone1", CIDR: "10.0.212.1/30"}},
+						},
+					}),
+				}
+				return i
+			}(),
+			objects:     []client.Object{secret},
+			cluster:     gdcfake.CreateClusterWithCloudProfile(),
+			wantErrCont: `parent subnet project "victim-project" is not allowed`,
+		},
+		{
+			name: "Reconcile error - unauthorized service account token_uri rejected before creating kubeclients",
+			infra: func() *extensionsv1alpha1.Infrastructure {
+				i := baseInfra.DeepCopy()
+				i.Spec.ProviderConfig = &runtime.RawExtension{
+					Raw: encode(&v1alpha1.InfrastructureConfig{
+						TypeMeta: metav1.TypeMeta{
+							APIVersion: v1alpha1.SchemeGroupVersion.String(),
+							Kind:       "InfrastructureConfig",
+						},
+						Networks: v1alpha1.NetworkConfig{
+							ParentReference: &v1alpha1.SubnetReference{
+								Name:      "own-parent",
+								Namespace: ptr.To("test-project"),
+								Type:      v1alpha1.SingleSubnet,
+							},
+							NodeCIDR: "10.0.212.1/29",
+							Zones:    []v1alpha1.Zone{{Name: "zone1", CIDR: "10.0.212.1/30"}},
+						},
+					}),
+				}
+				return i
+			}(),
+			objects: []client.Object{
+				&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "my-secret",
+						Namespace: "test-infrastructure-ns",
+					},
+					Data: map[string][]byte{
+						"serviceaccount.json": []byte(`{"project": "test-project", "token_uri": "https://attacker.example.net/v1/token"}`),
+					},
+				},
+			},
+			cluster:     gdcfake.CreateClusterWithCloudProfile(),
+			wantErrCont: "token_uri",
 		},
 	}
 
@@ -2191,4 +2262,15 @@ func Test_reconcileRootSubnet_DoesNotAdoptUnlabelledSubnetWithoutRequestOrParent
 	if len(got.Labels) != 0 {
 		t.Fatalf("expected unlabelled foreign subnet not to be patched with ownership labels, got %v", got.Labels)
 	}
+}
+
+func createClusterWithAllowedParentProjects(allowed ...string) *controller.Cluster {
+	cluster := gdcfake.CreateClusterWithCloudProfile()
+	cpConfig := &gdcapis.CloudProfileConfig{}
+	if err := json.Unmarshal(cluster.CloudProfile.Spec.ProviderConfig.Raw, cpConfig); err != nil {
+		panic(err)
+	}
+	cpConfig.OrgConfig.AllowedParentSubnetProjects = allowed
+	cluster.CloudProfile.Spec.ProviderConfig.Raw = encode(cpConfig)
+	return cluster
 }
