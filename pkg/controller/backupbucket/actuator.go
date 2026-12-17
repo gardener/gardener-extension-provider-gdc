@@ -242,13 +242,18 @@ func (a *actuator) deleteGeneratedSecret(ctx context.Context, bucketName string)
 // exhausted, the resume key is persisted in an annotation on the BackupBucket and a retryable error is returned
 // so that Gardener requeues the deletion; the following attempt continues from the stored key marker.
 // Any other problem (missing credentials, S3 errors) is logged and the sweep is skipped, keeping bucket deletion
-// best effort as before.
+// best effort as before. The exception is a GDC API call that is answered with Unauthorized: a rejected token
+// says nothing about the bucket, and the GDC client fetches a new token for the next call, so the bucket would
+// be deleted without the sweep. The error is returned instead, and the deletion is retried.
 func (a *actuator) sweepExpiredDeleteMarkersBeforeBucketDelete(ctx context.Context, backupBucket *extensionsv1alpha1.BackupBucket, bucketObject client.Object, bucketClient *backupBucketClientConfig) error {
 	if a.clientFactory == nil {
 		return nil
 	}
 	fetched := bucketObject.DeepCopyObject().(client.Object)
 	if err := bucketClient.orgClient.Get(ctx, client.ObjectKeyFromObject(bucketObject), fetched); err != nil {
+		if apierrors.IsUnauthorized(err) {
+			return fmt.Errorf("failed to read bucket %q before the expired delete marker sweep: %w", bucketObject.GetName(), err)
+		}
 		// Bucket already gone or not readable: nothing to sweep; bucket deletion below handles NotFound.
 		klog.V(2).Infof("Skipping expired delete marker sweep for bucket %q: %v", bucketObject.GetName(), err)
 		return nil //nolint:nilerr // the sweep is best effort
@@ -282,6 +287,9 @@ func (a *actuator) sweepExpiredDeleteMarkersBeforeBucketDelete(ctx context.Conte
 		return nil
 	}
 	accessKeys, err := storage.GetAccessKeyAndKeyID(ctx, bucketClient.orgClient, bucketClient.serviceAccount, bucketClient.gdchConfig.OrgClusterURL)
+	if apierrors.IsUnauthorized(err) {
+		return fmt.Errorf("failed to retrieve access keys before the expired delete marker sweep of bucket %q: %w", bucketObject.GetName(), err)
+	}
 	if err != nil || accessKeys == nil {
 		klog.Warningf("Skipping expired delete marker sweep before deleting bucket %q: failed to retrieve access keys: %v", bucketObject.GetName(), err)
 		return nil
