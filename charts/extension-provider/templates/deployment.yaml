@@ -41,11 +41,11 @@ spec:
         {{- if .Values.imageVectorOverwrite }}
         checksum/configmap-gdc-imagevector-overwrite: {{ include (print $.Template.BasePath "/configmap-imagevector-overwrite.yaml") . | sha256sum }}
         {{- end }}
-        {{- if and .Values.metrics.enableScraping }}
+        {{- if and .Values.metrics.enableScraping (include "metricsEnabled" .) }}
         prometheus.io/name: "{{ .Release.Name }}"
         prometheus.io/scrape: "true"
         # default metrics endpoint in controller-runtime
-        prometheus.io/port: "{{ .Values.metricsPort }}"
+        prometheus.io/port: "{{ include "metricsPort" . }}"
         {{- end }}
       labels:
         networking.gardener.cloud/to-runtime-apiserver: allowed
@@ -89,7 +89,7 @@ spec:
         - --worker-max-concurrent-reconciles={{ .Values.controllers.worker.concurrentSyncs }}
         - --webhook-config-namespace={{ .Release.Namespace }}
         - --webhook-config-service-port={{ .Values.webhookConfig.servicePort }}
-        - --webhook-config-server-port={{ .Values.webhookConfig.serverPort }}
+        - --webhook-config-server-port={{ include "webhookServerPort" . }}
         {{- if .Values.gardener.runtimeCluster.enabled }}
         - --controllers=backupbucket,backupentry,dnsrecord
         - --disable-webhooks=controlplane,shoot
@@ -98,10 +98,10 @@ spec:
         - --disable-controllers={{ .Values.disableControllers | join "," }}
         - --disable-webhooks={{ .Values.disableWebhooks | join "," }}
         {{- end }}
-        {{- if .Values.metricsPort }}
-        - --metrics-bind-address=:{{ .Values.metricsPort }}
+        {{- if include "metricsEnabled" . }}
+        - --metrics-bind-address=:{{ include "metricsPort" . }}
         {{- end }}
-        - --health-bind-address=:{{ .Values.healthPort }}
+        - --health-bind-address=:{{ include "healthPort" . }}
         - --gardener-version={{ .Values.gardener.version }}
         env:
         - name: LEADER_ELECTION_NAMESPACE
@@ -120,18 +120,18 @@ spec:
         livenessProbe:
           httpGet:
             path: /healthz
-            port: {{ .Values.healthPort }}
+            port: {{ include "healthPort" . }}
             scheme: HTTP
           initialDelaySeconds: 10
         readinessProbe:
           httpGet:
             path: /readyz
-            port: {{ .Values.healthPort }}
+            port: {{ include "healthPort" . }}
             scheme: HTTP
           initialDelaySeconds: 5
         ports:
         - name: webhook-server
-          containerPort: {{ .Values.webhookConfig.serverPort }}
+          containerPort: {{ include "webhookServerPort" . }}
           protocol: TCP
 {{- if .Values.resources }}
         resources:

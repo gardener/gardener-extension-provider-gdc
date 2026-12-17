@@ -26,8 +26,11 @@ resources:
     cpu: 50m
     memory: 64Mi
 env: []
-metricsPort: 8080
-healthPort: 8081
+# Ports may be plain numbers or templates. By default they are taken from .Values.usablePorts, the
+# port range gardenlet assigns to the extension, and fall back to the historical defaults when
+# usablePorts has fewer entries. An empty or zero metricsPort disables the metrics endpoint.
+metricsPort: '{{ include "usablePort" (dict "ctx" . "index" 0 "default" 8080) }}'
+healthPort: '{{ include "usablePort" (dict "ctx" . "index" 2 "default" 8081) }}'
 
 controllers:
   backupentry:
@@ -51,7 +54,7 @@ ignoreResources: false
 
 webhookConfig:
   servicePort: 443
-  serverPort: 10250
+  serverPort: '{{ include "usablePort" (dict "ctx" . "index" 1 "default" 10250) }}'
 
 # settings for metrics, e.g. scraping by seed-prometheus
 metrics:
@@ -92,3 +95,8 @@ gardener:
 #     tag: "3.1"
 #     version: ">= 1.12"
 #   ...
+
+usablePorts:
+- 8080  # metrics
+- 10250 # webhook server
+- 8081  # healthcheck
