@@ -403,7 +403,8 @@ func (a *actuator) updateProviderStatus(
 	infra.Status.EgressCIDRs = egressCIDRs
 	infra.Status.State = state
 	if err := a.client.Status().Patch(ctx, infra, patch); err != nil {
-		return fmt.Errorf("patch status for infrastructure %q: %w", infra.Name, err)
+		// Seed API error: never classify it as a user-resolvable infrastructure error.
+		return errors.Unclassified(fmt.Errorf("patch status for infrastructure %q: %w", infra.Name, err))
 	}
 	return nil
 }
