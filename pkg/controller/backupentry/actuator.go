@@ -125,14 +125,15 @@ func (a *actuator) Delete(ctx context.Context, log logr.Logger, backupEntry *ext
 
 // getClientAndConfig is a helper function to initialize all necessary clients and configurations
 func (a *actuator) getClientAndConfig(ctx context.Context, backupEntry *extensionsv1alpha1.BackupEntry) (*backupEntryClientConfig, error) {
+	// The credentials are read from the Seed; such errors are never user-resolvable infrastructure errors.
 	serviceAccount, err := gdc.GetServiceAccountFromSecretReference(ctx, a.client, backupEntry.Spec.SecretRef)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get service account for backup entry %s: %w", backupEntry.Name, err)
+		return nil, errors.Unclassified(fmt.Errorf("failed to get service account for backup entry %s: %w", backupEntry.Name, err))
 	}
 
 	gdchConfig, err := gdc.GetGDCHConfigFromSecretReference(ctx, a.client, backupEntry.Spec.SecretRef)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get GDCH config for backup entry %s: %w", backupEntry.Name, err)
+		return nil, errors.Unclassified(fmt.Errorf("failed to get GDCH config for backup entry %s: %w", backupEntry.Name, err))
 	}
 
 	orgClient, err := a.clientFactory.GetOrgClient(gdchConfig, serviceAccount, a.client.Scheme())

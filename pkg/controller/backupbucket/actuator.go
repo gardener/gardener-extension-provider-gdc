@@ -378,19 +378,21 @@ func (a *actuator) patchSweepKeyMarker(ctx context.Context, backupBucket *extens
 		}
 		backupBucket.Annotations[deleteMarkerSweepKeyMarkerAnnotation] = keyMarker
 	}
-	return a.client.Patch(ctx, backupBucket, client.MergeFrom(original))
+	// Seed API error: never classify it as a user-resolvable infrastructure error.
+	return errors.Unclassified(a.client.Patch(ctx, backupBucket, client.MergeFrom(original)))
 }
 
 // getClientAndConfig is a helper function to initialize all necessary clients and configurations
 func (a *actuator) getClientAndConfig(ctx context.Context, backupBucket *extensionsv1alpha1.BackupBucket) (*backupBucketClientConfig, error) {
+	// The credentials are read from the Seed; such errors are never user-resolvable infrastructure errors.
 	serviceAccount, err := gdc.GetServiceAccountFromSecretReference(ctx, a.client, backupBucket.Spec.SecretRef)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get service account for backup bucket %s: %w", backupBucket.Name, err)
+		return nil, errors.Unclassified(fmt.Errorf("failed to get service account for backup bucket %s: %w", backupBucket.Name, err))
 	}
 
 	gdchConfig, err := gdc.GetGDCHConfigFromSecretReference(ctx, a.client, backupBucket.Spec.SecretRef)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get GDCH config for backup bucket %s: %w", backupBucket.Name, err)
+		return nil, errors.Unclassified(fmt.Errorf("failed to get GDCH config for backup bucket %s: %w", backupBucket.Name, err))
 	}
 
 	orgClient, err := a.clientFactory.GetOrgClient(gdchConfig, serviceAccount, a.client.Scheme())
@@ -414,7 +416,8 @@ func (a *actuator) updateBackupBucketAnnotations(ctx context.Context, backupBuck
 	backupBucket.Annotations[gdc.FullyQualifiedBucketNameAnnotationKey] = fqBucketName
 
 	if err := a.client.Patch(ctx, backupBucket, client.MergeFrom(originalBackupBucket)); err != nil {
-		return fmt.Errorf("failed to patch BackupBucket annotations: %w", err)
+		// Seed API error: never classify it as a user-resolvable infrastructure error.
+		return errors.Unclassified(fmt.Errorf("failed to patch BackupBucket annotations: %w", err))
 	}
 	return nil
 }
@@ -515,7 +518,8 @@ func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *e
 		backupSecret.Data = backupSecretData
 		return nil
 	}); err != nil {
-		return fmt.Errorf("failed to create a backup secret: %w", err)
+		// Seed API error: never classify it as a user-resolvable infrastructure error.
+		return errors.Unclassified(fmt.Errorf("failed to create a backup secret: %w", err))
 	}
 
 	generatedSecretReference := &corev1.SecretReference{
@@ -526,7 +530,8 @@ func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *e
 	backupBucket.Status.GeneratedSecretRef = generatedSecretReference
 
 	if err := a.client.Status().Patch(ctx, backupBucket, client.MergeFrom(originalBackupBucket)); err != nil {
-		return fmt.Errorf("failed to patch BackupBucket Status: %w", err)
+		// Seed API error: never classify it as a user-resolvable infrastructure error.
+		return errors.Unclassified(fmt.Errorf("failed to patch BackupBucket Status: %w", err))
 	}
 
 	return nil
