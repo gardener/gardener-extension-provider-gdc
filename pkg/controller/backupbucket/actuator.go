@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/gardener/gardener/extensions/pkg/controller/backupbucket"
+	v1beta1helper "github.com/gardener/gardener/pkg/api/core/v1beta1/helper"
+	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	"github.com/gardener/gardener/pkg/controllerutils/reconciler"
 	"github.com/go-logr/logr"
@@ -47,7 +49,6 @@ import (
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/s3"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/admission/validator"
 	apisgdc "github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc"
-	"github.com/gardener/gardener-extension-provider-gdc/pkg/errors"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc/storage"
 )
@@ -123,22 +124,26 @@ func newActuator(mgr manager.Manager) backupbucket.Actuator {
 	return a
 }
 
+// Reconcile reconciles the BackupBucket. BackupBucket operates with operator-managed Seed
+// credentials (both the Seed API client and Seed.Spec.Backup.CredentialsRef), not Shoot owner
+// credentials, so errors are not passed through errors.DetermineError and cannot be misclassified
+// as Shoot-owner-resolvable errors (such as ERR_INFRA_UNAUTHORIZED).
 func (a *actuator) Reconcile(ctx context.Context, _ logr.Logger, backupBucket *extensionsv1alpha1.BackupBucket) error {
 	bucketClient, err := a.getClientAndConfig(ctx, backupBucket)
 	if err != nil {
-		return errors.DetermineError(fmt.Errorf("failed to get client and config while reconciling backup bucket %s: %w", backupBucket.Name, err))
+		return fmt.Errorf("failed to get client and config while reconciling backup bucket %s: %w", backupBucket.Name, err)
 	}
 	klog.Infof("Reconciling BackupBucket %s on OrgClusterURL: %s", backupBucket.Name, bucketClient.gdchConfig.OrgClusterURL)
 	isDualZone, err := storage.IsDualZoneBucketFlow(a.decoder, backupBucket.Name, bucketClient.gdchConfig, backupBucket.Spec.ProviderConfig)
 	if err != nil {
-		return errors.DetermineError(fmt.Errorf("failed to determine backup bucket type %s: %w while reconciling", backupBucket.Name, err))
+		return fmt.Errorf("failed to determine backup bucket type %s: %w while reconciling", backupBucket.Name, err)
 	}
 
 	if isDualZone {
-		return errors.DetermineError(a.reconcileDualZoneBucket(ctx, backupBucket, bucketClient))
+		return a.reconcileDualZoneBucket(ctx, backupBucket, bucketClient)
 	}
 
-	return errors.DetermineError(a.reconcileZonalBucket(ctx, backupBucket, bucketClient))
+	return a.reconcileZonalBucket(ctx, backupBucket, bucketClient)
 }
 
 func (a *actuator) reconcileZonalBucket(ctx context.Context, backupBucket *extensionsv1alpha1.BackupBucket, bucketClient *backupBucketClientConfig) error {
@@ -148,7 +153,11 @@ func (a *actuator) reconcileZonalBucket(ctx context.Context, backupBucket *exten
 
 	bucket, err := storage.GetAndValidateZonalBucket(ctx, bucketClient.orgClient, client.ObjectKey{Name: backupBucket.Name, Namespace: bucketClient.serviceAccount.Project})
 	if err != nil {
-		return fmt.Errorf("RetryableError: failed to get bucket with bucket name %v: %w", backupBucket.Name, err)
+		retryErr := fmt.Errorf("RetryableError: failed to get bucket with bucket name %v: %w", backupBucket.Name, err)
+		if stderrors.Is(err, storage.ErrBucketNotReady) {
+			return v1beta1helper.NewErrorWithCodes(retryErr, gardencorev1beta1.ErrorRetryableInfraDependencies)
+		}
+		return retryErr
 	}
 
 	if err := a.updateBackupBucketAnnotations(ctx, backupBucket, bucket.Status.FullyQualifiedName); err != nil {
@@ -165,7 +174,11 @@ func (a *actuator) reconcileDualZoneBucket(ctx context.Context, backupBucket *ex
 
 	bucket, err := storage.GetAndValidateDualZoneBucket(ctx, bucketClient.orgClient, client.ObjectKey{Name: backupBucket.Name, Namespace: bucketClient.serviceAccount.Project})
 	if err != nil {
-		return fmt.Errorf("RetryableError: failed to get bucket with bucket name %v: %w", backupBucket.Name, err)
+		retryErr := fmt.Errorf("RetryableError: failed to get bucket with bucket name %v: %w", backupBucket.Name, err)
+		if stderrors.Is(err, storage.ErrBucketNotReady) {
+			return v1beta1helper.NewErrorWithCodes(retryErr, gardencorev1beta1.ErrorRetryableInfraDependencies)
+		}
+		return retryErr
 	}
 
 	if err := a.updateBackupBucketAnnotations(ctx, backupBucket, bucket.Status.FullyQualifiedName); err != nil {
@@ -189,7 +202,7 @@ func (a *actuator) Delete(ctx context.Context, _ logr.Logger, backupBucket *exte
 
 	isDualZone, err := storage.IsDualZoneBucketFlow(a.decoder, backupBucket.Name, bucketClient.gdchConfig, backupBucket.Spec.ProviderConfig)
 	if err != nil {
-		return errors.DetermineError(fmt.Errorf("failed to determine backup bucket type %s: %w while deleting", backupBucket.Name, err))
+		return fmt.Errorf("failed to determine backup bucket type %s: %w while deleting", backupBucket.Name, err)
 	}
 
 	var bucketToDelete client.Object
@@ -203,7 +216,7 @@ func (a *actuator) Delete(ctx context.Context, _ logr.Logger, backupBucket *exte
 	bucketToDelete.SetNamespace(bucketClient.serviceAccount.Project)
 
 	if err := a.sweepExpiredDeleteMarkersBeforeBucketDelete(ctx, backupBucket, bucketToDelete, bucketClient); err != nil {
-		return errors.DetermineError(err)
+		return err
 	}
 
 	if err := bucketClient.orgClient.Delete(ctx, bucketToDelete); err != nil {
@@ -358,8 +371,11 @@ func (a *actuator) sweepExpiredDeleteMarkersBeforeBucketDelete(ctx context.Conte
 	// Requeue promptly: the remaining work is known and bounded, so exponential backoff would only delay it.
 	return &reconciler.RequeueAfterError{
 		RequeueAfter: deleteMarkerSweepRequeueInterval,
-		Cause: fmt.Errorf("RetryableError: expired delete marker sweep for bucket %q (%s) in progress: removed %d markers in %d page(s), resuming after key %q",
-			backupBucket.Name, fqn, result.DeletedMarkers, result.ScannedPages, resumeAfter),
+		Cause: v1beta1helper.NewErrorWithCodes(
+			fmt.Errorf("RetryableError: expired delete marker sweep for bucket %q (%s) in progress: removed %d markers in %d page(s), resuming after key %q",
+				backupBucket.Name, fqn, result.DeletedMarkers, result.ScannedPages, resumeAfter),
+			gardencorev1beta1.ErrorRetryableInfraDependencies,
+		),
 	}
 }
 
@@ -386,21 +402,19 @@ func (a *actuator) patchSweepKeyMarker(ctx context.Context, backupBucket *extens
 		}
 		backupBucket.Annotations[deleteMarkerSweepKeyMarkerAnnotation] = keyMarker
 	}
-	// Seed API error: never classify it as a user-resolvable infrastructure error.
-	return errors.Unclassified(a.client.Patch(ctx, backupBucket, client.MergeFrom(original)))
+	return a.client.Patch(ctx, backupBucket, client.MergeFrom(original))
 }
 
 // getClientAndConfig is a helper function to initialize all necessary clients and configurations
 func (a *actuator) getClientAndConfig(ctx context.Context, backupBucket *extensionsv1alpha1.BackupBucket) (*backupBucketClientConfig, error) {
-	// The credentials are read from the Seed; such errors are never user-resolvable infrastructure errors.
 	serviceAccount, err := gdc.GetServiceAccountFromSecretReference(ctx, a.client, backupBucket.Spec.SecretRef)
 	if err != nil {
-		return nil, errors.Unclassified(fmt.Errorf("failed to get service account for backup bucket %s: %w", backupBucket.Name, err))
+		return nil, fmt.Errorf("failed to get service account for backup bucket %s: %w", backupBucket.Name, err)
 	}
 
 	gdchConfig, err := gdc.GetGDCHConfigFromSecretReference(ctx, a.client, backupBucket.Spec.SecretRef)
 	if err != nil {
-		return nil, errors.Unclassified(fmt.Errorf("failed to get GDCH config for backup bucket %s: %w", backupBucket.Name, err))
+		return nil, fmt.Errorf("failed to get GDCH config for backup bucket %s: %w", backupBucket.Name, err)
 	}
 
 	orgClient, err := a.clientFactory.GetOrgClient(gdchConfig, serviceAccount, a.client.Scheme())
@@ -424,8 +438,7 @@ func (a *actuator) updateBackupBucketAnnotations(ctx context.Context, backupBuck
 	backupBucket.Annotations[gdc.FullyQualifiedBucketNameAnnotationKey] = fqBucketName
 
 	if err := a.client.Patch(ctx, backupBucket, client.MergeFrom(originalBackupBucket)); err != nil {
-		// Seed API error: never classify it as a user-resolvable infrastructure error.
-		return errors.Unclassified(fmt.Errorf("failed to patch BackupBucket annotations: %w", err))
+		return fmt.Errorf("failed to patch BackupBucket annotations: %w", err)
 	}
 	return nil
 }
@@ -526,8 +539,7 @@ func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *e
 		backupSecret.Data = backupSecretData
 		return nil
 	}); err != nil {
-		// Seed API error: never classify it as a user-resolvable infrastructure error.
-		return errors.Unclassified(fmt.Errorf("failed to create a backup secret: %w", err))
+		return fmt.Errorf("failed to create a backup secret: %w", err)
 	}
 
 	generatedSecretReference := &corev1.SecretReference{
@@ -538,8 +550,7 @@ func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *e
 	backupBucket.Status.GeneratedSecretRef = generatedSecretReference
 
 	if err := a.client.Status().Patch(ctx, backupBucket, client.MergeFrom(originalBackupBucket)); err != nil {
-		// Seed API error: never classify it as a user-resolvable infrastructure error.
-		return errors.Unclassified(fmt.Errorf("failed to patch BackupBucket Status: %w", err))
+		return fmt.Errorf("failed to patch BackupBucket Status: %w", err)
 	}
 
 	return nil

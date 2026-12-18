@@ -38,6 +38,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/utils/ptr"
@@ -1612,6 +1613,9 @@ func TestLegacyGDC1162Compatibility_FallbackAndDeleteMarkerSweep(t *testing.T) {
 				if !apierrors.IsUnauthorized(err) {
 					t.Fatalf("expected the Unauthorized error to be returned, got %v", err)
 				}
+				if codes := v1beta1helper.ExtractErrorCodes(err); len(codes) != 0 {
+					t.Fatalf("expected no Gardener error codes so deletion is retried, got %v (%v)", codes, err)
+				}
 				if err := orgClient.Get(context.Background(), client.ObjectKey{Name: backupBucketName, Namespace: testProject}, &objectv1.Bucket{}); err != nil {
 					t.Fatalf("bucket must not be deleted when the sweep could not run: %v", err)
 				}
@@ -1704,4 +1708,175 @@ func TestLegacyGDC1162Compatibility_FallbackAndDeleteMarkerSweep(t *testing.T) {
 			t.Fatalf("expected existing resume marker to be preserved across zero-progress timeout, got %q", got)
 		}
 	})
+}
+
+func TestBackupBucketErrorClassification(t *testing.T) {
+	decoder := serializer.NewCodecFactory(getRuntimeScheme(), serializer.EnableStrict).UniversalDecoder()
+	credSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: credentialSecretName, Namespace: testProject},
+		Data: map[string][]byte{
+			"serviceaccount.json": []byte(fmt.Sprintf(`{"Name":%q,"project":%q}`, serviceAccountName, testProject)),
+			"gdch-config":         []byte(`{"caData":"ZmFrZS1jYWRhdGE=","orgClusterURL":"https://management-kube.apiserver.gdc1.us-west16-c.s.gpcdemolabs.com"}`),
+		},
+	}
+	accessKeySecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        credentialSecretName,
+			Namespace:   storage.ObjectStorageAccessKeyNamespace,
+			Labels:      map[string]string{objectv1.SubjectTypeLabel: "User"},
+			Annotations: map[string]string{objectv1.SubjectAnnotation: fmt.Sprintf("system:serviceaccount:%s:%s", testProject, serviceAccountName)},
+		},
+		Data: map[string][]byte{"access-key-id": []byte(testAccessKeyID), "secret-access-key": []byte(testSecretAccessKey)},
+	}
+	newBB := func() *extensionsv1alpha1.BackupBucket {
+		return &extensionsv1alpha1.BackupBucket{
+			ObjectMeta: metav1.ObjectMeta{Name: backupBucketName},
+			Spec: extensionsv1alpha1.BackupBucketSpec{
+				Region:    "us-west1",
+				SecretRef: corev1.SecretReference{Name: credentialSecretName, Namespace: testProject},
+			},
+		}
+	}
+
+	seedForbiddenErr := apierrors.NewForbidden(
+		schema.GroupResource{Group: "extensions.gardener.cloud", Resource: "backupbuckets"},
+		backupBucketName,
+		fmt.Errorf(`User "system:serviceaccount:garden:gardener-extension-provider-gdc" cannot patch resource "backupbuckets" in API group "extensions.gardener.cloud" at the cluster scope`),
+	)
+	gdcForbiddenErr := apierrors.NewForbidden(
+		schema.GroupResource{Group: "object.gdc.goog", Resource: "buckets"},
+		backupBucketName,
+		fmt.Errorf(`User "system:serviceaccount:%s:%s" cannot get resource "buckets" in API group "object.gdc.goog" in the namespace "%s"`, testProject, serviceAccountName, testProject),
+	)
+
+	t.Run("bucket not ready is classified as ErrorRetryableInfraDependencies", func(t *testing.T) {
+		bb := newBB()
+		orgClient := newTestClient(newBucket(backupBucketName, false), accessKeySecret.DeepCopy())
+		a := &actuator{
+			client:  newTestClient(bb, credSecret.DeepCopy()),
+			decoder: decoder,
+			clientFactory: &mockClientFactory{
+				mockGetOrgClientFn: func(_ *gdcclient.OrgClusterConfig, _ *auth.ServiceAccount, _ *runtime.Scheme) (client.Client, error) {
+					return orgClient, nil
+				},
+			},
+		}
+
+		err := a.Reconcile(context.Background(), logr.Logger{}, bb)
+		if err == nil {
+			t.Fatal("Reconcile() expected error, got nil")
+		}
+		wantCodes := []gardencorev1beta1.ErrorCode{gardencorev1beta1.ErrorRetryableInfraDependencies}
+		if codes := v1beta1helper.ExtractErrorCodes(err); !slices.Equal(codes, wantCodes) {
+			t.Fatalf("Reconcile() codes = %v, want %v (%v)", codes, wantCodes, err)
+		}
+	})
+
+	unclassifiedReconcileCases := []struct {
+		name          string
+		seedIntercept interceptor.Funcs
+		gdcIntercept  interceptor.Funcs
+		gdcObjects    []client.Object
+	}{
+		{
+			name: "seed get credential secret forbidden",
+			seedIntercept: interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Secret); ok {
+						return seedForbiddenErr
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			},
+			gdcObjects: []client.Object{newBucket(backupBucketName, true), accessKeySecret.DeepCopy()},
+		},
+		{
+			name: "seed patch annotations forbidden",
+			seedIntercept: interceptor.Funcs{
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*extensionsv1alpha1.BackupBucket); ok {
+						return seedForbiddenErr
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			},
+			gdcObjects: []client.Object{newBucket(backupBucketName, true), accessKeySecret.DeepCopy()},
+		},
+		{
+			name: "seed create generated backup secret forbidden",
+			seedIntercept: interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if s, ok := obj.(*corev1.Secret); ok && s.Namespace == generatedSecretNamespace {
+						return seedForbiddenErr
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+			},
+			gdcObjects: []client.Object{newBucket(backupBucketName, true), accessKeySecret.DeepCopy()},
+		},
+		{
+			name: "seed status patch forbidden",
+			seedIntercept: interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if subResourceName == "status" {
+						return seedForbiddenErr
+					}
+					return cl.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				},
+			},
+			gdcObjects: []client.Object{newBucket(backupBucketName, true), accessKeySecret.DeepCopy()},
+		},
+		{
+			name: "GDC orgClient bucket forbidden using Seed backup credentials",
+			gdcIntercept: interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*objectv1.Bucket); ok {
+						return gdcForbiddenErr
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			},
+		},
+		{
+			name: "GDC orgClient access key forbidden using Seed backup credentials",
+			gdcIntercept: interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Secret); ok {
+						return apierrors.NewForbidden(
+							schema.GroupResource{Group: "", Resource: "secrets"},
+							credentialSecretName,
+							fmt.Errorf(`User "system:serviceaccount:%s:%s" cannot get resource "secrets" in API group "" in the namespace "%s"`, testProject, serviceAccountName, storage.ObjectStorageAccessKeyNamespace),
+						)
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			},
+			gdcObjects: []client.Object{newBucket(backupBucketName, true)},
+		},
+	}
+
+	for _, tc := range unclassifiedReconcileCases {
+		t.Run(tc.name+" has no Gardener error codes", func(t *testing.T) {
+			bb := newBB()
+			seedClient := interceptor.NewClient(newTestClient(bb, credSecret.DeepCopy()).(client.WithWatch), tc.seedIntercept)
+			orgClient := interceptor.NewClient(newTestClient(tc.gdcObjects...).(client.WithWatch), tc.gdcIntercept)
+			a := &actuator{
+				client:  seedClient,
+				decoder: decoder,
+				clientFactory: &mockClientFactory{
+					mockGetOrgClientFn: func(_ *gdcclient.OrgClusterConfig, _ *auth.ServiceAccount, _ *runtime.Scheme) (client.Client, error) {
+						return orgClient, nil
+					},
+				},
+			}
+
+			err := a.Reconcile(context.Background(), logr.Logger{}, bb)
+			if err == nil {
+				t.Fatal("Reconcile() expected error, got nil")
+			}
+			if codes := v1beta1helper.ExtractErrorCodes(err); len(codes) != 0 {
+				t.Fatalf("BackupBucket error using operator credentials must not be classified, got codes %v (%v)", codes, err)
+			}
+		})
+	}
 }

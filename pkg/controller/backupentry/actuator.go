@@ -38,7 +38,6 @@ import (
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/s3"
-	"github.com/gardener/gardener-extension-provider-gdc/pkg/errors"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc"
 	storage "github.com/gardener/gardener-extension-provider-gdc/pkg/gdc/storage"
 )
@@ -108,6 +107,10 @@ func (a *actuator) GetETCDSecretData(_ context.Context, _ logr.Logger, _ *extens
 	return backupSecretData, nil
 }
 
+// Delete removes the BackupEntry objects from the Seed's backup bucket. BackupEntry operates
+// with operator-managed Seed backup credentials (from BackupBucket.Status.GeneratedSecretRef),
+// not Shoot owner credentials, so errors are not passed through errors.DetermineError and cannot
+// be propagated onto the Shoot as Shoot-owner-resolvable errors (such as ERR_INFRA_UNAUTHORIZED).
 func (a *actuator) Delete(ctx context.Context, log logr.Logger, backupEntry *extensionsv1alpha1.BackupEntry) error {
 	// Avoid credential reads and client setup if reconciliation is already canceled.
 	if err := ctx.Err(); err != nil {
@@ -115,25 +118,23 @@ func (a *actuator) Delete(ctx context.Context, log logr.Logger, backupEntry *ext
 	}
 	bucketClient, err := a.getClientAndConfig(ctx, backupEntry)
 	if err != nil {
-		return errors.DetermineError(fmt.Errorf("failed to get client and config while deleting backup entry %s: %w", backupEntry.Name, err))
+		return fmt.Errorf("failed to get client and config while deleting backup entry %s: %w", backupEntry.Name, err)
 	}
 	entryName := strings.TrimPrefix(backupEntry.Name, v1beta1constants.BackupSourcePrefix+"-")
 
-	// TODO(b/334957997): find out the GDCH specific error code and validate the error conversion
-	return errors.DetermineError(a.deleteObjectsWithPrefix(ctx, log, backupEntry.Spec.BucketName, backupEntry.Spec.ProviderConfig, fmt.Sprintf("%s/", entryName), bucketClient))
+	return a.deleteObjectsWithPrefix(ctx, log, backupEntry.Spec.BucketName, backupEntry.Spec.ProviderConfig, fmt.Sprintf("%s/", entryName), bucketClient)
 }
 
 // getClientAndConfig is a helper function to initialize all necessary clients and configurations
 func (a *actuator) getClientAndConfig(ctx context.Context, backupEntry *extensionsv1alpha1.BackupEntry) (*backupEntryClientConfig, error) {
-	// The credentials are read from the Seed; such errors are never user-resolvable infrastructure errors.
 	serviceAccount, err := gdc.GetServiceAccountFromSecretReference(ctx, a.client, backupEntry.Spec.SecretRef)
 	if err != nil {
-		return nil, errors.Unclassified(fmt.Errorf("failed to get service account for backup entry %s: %w", backupEntry.Name, err))
+		return nil, fmt.Errorf("failed to get service account for backup entry %s: %w", backupEntry.Name, err)
 	}
 
 	gdchConfig, err := gdc.GetGDCHConfigFromSecretReference(ctx, a.client, backupEntry.Spec.SecretRef)
 	if err != nil {
-		return nil, errors.Unclassified(fmt.Errorf("failed to get GDCH config for backup entry %s: %w", backupEntry.Name, err))
+		return nil, fmt.Errorf("failed to get GDCH config for backup entry %s: %w", backupEntry.Name, err)
 	}
 
 	orgClient, err := a.clientFactory.GetOrgClient(gdchConfig, serviceAccount, a.client.Scheme())
