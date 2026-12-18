@@ -16,6 +16,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -88,20 +89,24 @@ func GetAndValidateDualZoneBucket(ctx context.Context, orgClient client.Client, 
 	return &bucketObject, nil
 }
 
+// ErrBucketNotReady indicates that a GDC Bucket resource exists and was read successfully,
+// but has not yet reached a ready state with populated status fields.
+var ErrBucketNotReady = errors.New("bucket object is not ready")
+
 // validateBucketStatus contains the common validation logic for any bucket type.
 // It checks for readiness and the presence of essential status fields.
 func validateBucketStatus(conditions []metav1.Condition, endpoint string, fqn string, region string) error {
 	if !meta.IsStatusConditionTrue(conditions, objectv1.BucketReady) {
-		return fmt.Errorf("bucket object is not ready")
+		return ErrBucketNotReady
 	}
 	if endpoint == "" {
-		return fmt.Errorf("bucket Endpoint is empty")
+		return fmt.Errorf("%w: bucket Endpoint is empty", ErrBucketNotReady)
 	}
 	if fqn == "" {
-		return fmt.Errorf("bucket fully qualified name is empty")
+		return fmt.Errorf("%w: bucket fully qualified name is empty", ErrBucketNotReady)
 	}
 	if region == "" {
-		return fmt.Errorf("bucket region is empty")
+		return fmt.Errorf("%w: bucket region is empty", ErrBucketNotReady)
 	}
 	return nil
 }

@@ -23,13 +23,16 @@ import (
 	"sync/atomic"
 	"testing"
 
+	v1beta1helper "github.com/gardener/gardener/pkg/api/core/v1beta1/helper"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	"github.com/go-logr/logr"
 	objectv1 "github.com/googlecloudplatform/google-distributed-cloud-apis/pkg/apis/public/object/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/util/cert"
@@ -324,6 +327,104 @@ func TestActuator_Delete(t *testing.T) {
 		}
 		if _, exists := mockBucket.Objects["recent-shoot/still-recoverable"]; !exists {
 			t.Errorf("expected recent-shoot/still-recoverable (with noncurrent version) to be preserved")
+		}
+	})
+
+	t.Run("seed get secret forbidden has no Gardener error codes", func(t *testing.T) {
+		seedForbiddenErr := apierrors.NewForbidden(
+			schema.GroupResource{Group: "", Resource: "secrets"},
+			credentialSecretName,
+			fmt.Errorf(`User "system:serviceaccount:garden:gardener-extension-provider-gdc" cannot get resource "secrets" in API group "" in the namespace "%s"`, testProject),
+		)
+		seedClient := interceptor.NewClient(newTestClient(credentialSecret).(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					return seedForbiddenErr
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		})
+		a := &actuator{
+			client:        seedClient,
+			decoder:       serializer.NewCodecFactory(runtime.NewScheme(), serializer.EnableStrict).UniversalDecoder(),
+			clientFactory: &mockClientFactory{},
+		}
+
+		err := a.Delete(context.Background(), logr.Logger{}, baseBackupEntry)
+		if err == nil {
+			t.Fatal("Delete() expected error, got nil")
+		}
+		if codes := v1beta1helper.ExtractErrorCodes(err); len(codes) != 0 {
+			t.Fatalf("seed RBAC error must not be classified, got codes %v (%v)", codes, err)
+		}
+	})
+
+	t.Run("GDC orgClient bucket forbidden using Seed backup credentials has no Gardener error codes", func(t *testing.T) {
+		gdcForbiddenErr := apierrors.NewForbidden(
+			schema.GroupResource{Group: "object.gdc.goog", Resource: "buckets"},
+			testBucketName,
+			fmt.Errorf(`User "system:serviceaccount:%s:%s" cannot get resource "buckets" in API group "object.gdc.goog" in the namespace "%s"`, testProject, serviceAccountName, testProject),
+		)
+		orgClient := interceptor.NewClient(newTestClient().(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*objectv1.Bucket); ok {
+					return gdcForbiddenErr
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		})
+		a := &actuator{
+			client:  newTestClient(credentialSecret),
+			decoder: serializer.NewCodecFactory(runtime.NewScheme(), serializer.EnableStrict).UniversalDecoder(),
+			clientFactory: &mockClientFactory{
+				mockGetOrgClientFn: func(_ *gdcclient.OrgClusterConfig, _ *auth.ServiceAccount, _ *runtime.Scheme) (client.Client, error) {
+					return orgClient, nil
+				},
+			},
+		}
+
+		err := a.Delete(context.Background(), logr.Logger{}, baseBackupEntry)
+		if err == nil {
+			t.Fatal("Delete() expected error, got nil")
+		}
+		if codes := v1beta1helper.ExtractErrorCodes(err); len(codes) != 0 {
+			t.Fatalf("BackupEntry error using Seed backup credentials must not be classified, got codes %v (%v)", codes, err)
+		}
+	})
+
+	t.Run("S3 AccessDenied using Seed backup credentials has no Gardener error codes", func(t *testing.T) {
+		a := &actuator{
+			client:  newTestClient(credentialSecret),
+			decoder: serializer.NewCodecFactory(runtime.NewScheme(), serializer.EnableStrict).UniversalDecoder(),
+			clientFactory: &mockClientFactory{
+				mockGetOrgClientFn: func(_ *gdcclient.OrgClusterConfig, _ *auth.ServiceAccount, _ *runtime.Scheme) (client.Client, error) {
+					return newTestClient(newBucket(testBucketName, defaultS3Endpoint, defaultRegion), accessKeySecret), nil
+				},
+				mockNewS3ClientFn: func(_ *s3.Config) (s3.Client, error) {
+					return s3.CreateMockS3Client(s3.MockS3ClientConfig{
+						Buckets: map[string]*s3.MockBucket{
+							testBucketFQN: {
+								Objects: map[string]*s3.MockObject{
+									"my-shoot/data": {
+										Versions: []*s3.MockObjectVersion{{VersionID: ptr.To("v1"), Data: []byte("x"), IsLatest: true}},
+									},
+								},
+							},
+						},
+						DeleteObjectFunc: func(_ s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error) {
+							return nil, fmt.Errorf("AccessDenied: Access Denied")
+						},
+					}), nil
+				},
+			},
+		}
+
+		err := a.Delete(context.Background(), logr.Logger{}, baseBackupEntry)
+		if err == nil {
+			t.Fatal("Delete() expected error, got nil")
+		}
+		if codes := v1beta1helper.ExtractErrorCodes(err); len(codes) != 0 {
+			t.Fatalf("BackupEntry S3 error using Seed backup credentials must not be classified, got codes %v (%v)", codes, err)
 		}
 	})
 }

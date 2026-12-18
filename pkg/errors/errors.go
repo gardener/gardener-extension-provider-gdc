@@ -63,10 +63,11 @@ func (e *unclassifiedError) Error() string { return e.err.Error() }
 func (e *unclassifiedError) Unwrap() error { return e.err }
 
 // Unclassified wraps err so that DetermineError returns it without attaching Gardener error
-// codes. Use it for errors of the extension's own Seed API client (for example status or
-// annotation patches): the Seed API server emits the same `is forbidden: User ... cannot ...`
-// message as the GDC API servers, and classifying a missing permission of the extension's own
-// service account as a user-resolvable ERR_INFRA_UNAUTHORIZED would hide an operator problem.
+// codes. Use it for errors from operator-managed credentials that run inside DetermineError
+// (for example, the extension's own Seed API client for status or annotation patches): the Seed
+// API server emits the same `is forbidden: User ... cannot ...` message as the GDC API servers,
+// and classifying a missing permission of an operator-managed service account as a
+// user-resolvable ERR_INFRA_UNAUTHORIZED would hide an operator problem.
 func Unclassified(err error) error {
 	if err == nil {
 		return nil
@@ -77,6 +78,9 @@ func Unclassified(err error) error {
 // DetermineError classifies provider errors into Gardener ErrorCodes while preserving
 // *reconciler.RequeueAfterError as the outer error type so Gardener's ReconcileErr
 // requeues after RequeueAfter instead of falling back to controller-runtime exponential backoff.
+// Call this only for requests made with Shoot-owner-managed credentials (such as Infrastructure
+// and Bastion); controllers using operator-managed Seed credentials (such as BackupBucket and
+// BackupEntry) should not classify errors as user-resolvable.
 // Errors wrapped with Unclassified (at any depth, including the cause of a
 // *reconciler.RequeueAfterError) are returned unchanged.
 func DetermineError(err error) error {
