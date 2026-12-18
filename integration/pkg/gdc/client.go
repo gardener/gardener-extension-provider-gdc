@@ -15,8 +15,11 @@
 package gdc
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"os"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/clientcmd"
@@ -27,8 +30,13 @@ import (
 )
 
 const (
-	defaultClientQPS   = 100.0
-	defaultClientBurst = 150
+	defaultClientQPS          = 100.0
+	defaultClientBurst        = 150
+	defaultDialTimeout        = 10 * time.Second
+	defaultKeepAlivePeriod    = 30 * time.Second
+	defaultDialMaxAttempts    = 3
+	defaultDialInitialBackoff = 500 * time.Millisecond
+	kubeconfigMaxAttempts     = 4
 )
 
 // GetUserClusterKubeconfig fetches credentials for a user cluster using the gdcloud CLI.
@@ -38,7 +46,19 @@ func GetUserClusterKubeconfig(gdcloudClient *gdcloud.TestingClient, zone, projec
 	if err := os.Setenv("KUBECONFIG", kubeconfigPath); err != nil {
 		return "", fmt.Errorf("unable to set KUBECONFIG variable %w", err)
 	}
-	result, err := gdcloudClient.Exec("clusters", "get-credentials", cluster, "--project="+project, "--zone="+zone, "--standard")
+	var (
+		result []byte
+		err    error
+	)
+	for attempt := 1; attempt <= kubeconfigMaxAttempts; attempt++ {
+		result, err = gdcloudClient.Exec("clusters", "get-credentials", cluster, "--project="+project, "--zone="+zone, "--standard")
+		if err == nil {
+			break
+		}
+		if attempt < kubeconfigMaxAttempts {
+			time.Sleep(time.Duration(attempt) * 2 * time.Second)
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("failed to get cluster credentials (output: %s): %w", result, err)
 	}
@@ -61,6 +81,7 @@ func GetUserClusterClient(gdcloudClient *gdcloud.TestingClient, zone, project, c
 	if err != nil {
 		return nil, fmt.Errorf("error building kubeconfig: %w", err)
 	}
+	config.Dial = defaultRetryingDialContext()
 	config.QPS = defaultClientQPS
 	config.Burst = defaultClientBurst
 	return client.NewWithWatch(config, client.Options{
@@ -74,7 +95,19 @@ func GetGlobalClient(gdcloudClient *gdcloud.TestingClient, scheme *runtime.Schem
 	if err := os.Setenv("KUBECONFIG", kubeconfigPath); err != nil {
 		return nil, fmt.Errorf("unable to set KUBECONFIG variable %w", err)
 	}
-	result, err := gdcloudClient.Exec("clusters", "get-credentials", "global-api")
+	var (
+		result []byte
+		err    error
+	)
+	for attempt := 1; attempt <= kubeconfigMaxAttempts; attempt++ {
+		result, err = gdcloudClient.Exec("clusters", "get-credentials", "global-api")
+		if err == nil {
+			break
+		}
+		if attempt < kubeconfigMaxAttempts {
+			time.Sleep(time.Duration(attempt) * 2 * time.Second)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get cluster credentials (output: %s): %w", result, err)
 	}
@@ -85,11 +118,70 @@ func GetGlobalClient(gdcloudClient *gdcloud.TestingClient, scheme *runtime.Schem
 	if err != nil {
 		return nil, fmt.Errorf("error building kubeconfig: %w", err)
 	}
+	config.Dial = defaultRetryingDialContext()
 	config.QPS = defaultClientQPS
 	config.Burst = defaultClientBurst
 	return client.NewWithWatch(config, client.Options{
 		Scheme: scheme,
 	})
+}
+
+type dialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func defaultRetryingDialContext() dialContextFunc {
+	baseDialer := &net.Dialer{
+		Timeout:   defaultDialTimeout,
+		KeepAlive: defaultKeepAlivePeriod,
+	}
+	return newRetryingDialContext(baseDialer.DialContext, defaultDialMaxAttempts, defaultDialInitialBackoff, sleepWithContext)
+}
+
+// newRetryingDialContext wraps a DialContext function with bounded retries so
+// brief DNS or TCP connect timeouts do not fail presubmit test setup or cleanup.
+func newRetryingDialContext(
+	dialFn dialContextFunc,
+	maxAttempts int,
+	initialBackoff time.Duration,
+	sleepFn func(context.Context, time.Duration) error,
+) dialContextFunc {
+	if maxAttempts <= 0 {
+		maxAttempts = defaultDialMaxAttempts
+	}
+	if initialBackoff <= 0 {
+		initialBackoff = defaultDialInitialBackoff
+	}
+	if sleepFn == nil {
+		sleepFn = sleepWithContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var (
+			conn net.Conn
+			err  error
+		)
+		backoff := initialBackoff
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			conn, err = dialFn(ctx, network, addr)
+			if err == nil || attempt == maxAttempts || ctx.Err() != nil {
+				return conn, err
+			}
+			if sleepErr := sleepFn(ctx, backoff); sleepErr != nil {
+				return nil, err
+			}
+			backoff *= 2
+		}
+		return conn, err
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // injectHermeticEnvIntoKubeconfig injects the given config directory into the
