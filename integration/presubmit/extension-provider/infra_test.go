@@ -123,7 +123,13 @@ func (f *infraTestFixture) test(t *testing.T) {
 	t.Run("InfrastructureAll", func(t *testing.T) {
 		t.Run("SingleZoneInfrastructureCreation", func(t *testing.T) {
 			t.Parallel()
-			namespace, saSecretName := f.setupInfraTestEnvironment(ctx, t, caData)
+			// The allowlists name only other hosts and projects. The token_uri host in the
+			// organization's domain and the parent subnet in the shoot's own project must
+			// still be accepted.
+			namespace, saSecretName := f.setupInfraTestEnvironment(ctx, t, caData, func(orgConfig *v1alpha1.OrgConfig) {
+				orgConfig.AllowedTokenURIHosts = []string{"sts.not-used.invalid"}
+				orgConfig.AllowedParentSubnetProjects = []string{"not-used-project"}
+			})
 			f.testSingleZoneInfrastructureCreation(ctx, t, namespace, saSecretName)
 		})
 
@@ -145,10 +151,27 @@ func (f *infraTestFixture) test(t *testing.T) {
 			otherNamespace, otherSASecretName := f.setupInfraTestEnvironment(ctx, t, caData)
 			f.testSameNameInfrastructureKeepsSubnets(ctx, t, namespace, saSecretName, otherNamespace, otherSASecretName)
 		})
+
+		t.Run("RejectsTokenURIOutsideOrganization", func(t *testing.T) {
+			t.Parallel()
+			namespace, _ := f.setupInfraTestEnvironment(ctx, t, caData)
+			f.testRejectsTokenURIOutsideOrganization(ctx, t, namespace)
+		})
+
+		t.Run("RejectsParentSubnetProjectNotAllowed", func(t *testing.T) {
+			t.Parallel()
+			namespace, saSecretName := f.setupInfraTestEnvironment(ctx, t, caData, func(orgConfig *v1alpha1.OrgConfig) {
+				orgConfig.AllowedParentSubnetProjects = []string{"allowed-parent-project"}
+			})
+			f.testRejectsParentSubnetProjectNotAllowed(ctx, t, namespace, saSecretName)
+		})
 	})
 }
 
-func (f *infraTestFixture) setupInfraTestEnvironment(ctx context.Context, t *testing.T, caData []byte) (string, string) {
+// setupInfraTestEnvironment creates a namespace with a Cluster and a service account secret
+// for an Infrastructure, and returns the names of the namespace and the secret.
+// mutateOrgConfig changes the orgConfig of the CloudProfile in the Cluster.
+func (f *infraTestFixture) setupInfraTestEnvironment(ctx context.Context, t *testing.T, caData []byte, mutateOrgConfig ...func(*v1alpha1.OrgConfig)) (string, string) {
 	// Generate unique namespace for the infrastructure test
 	namespace := fmt.Sprintf("%s-infra-%s", f.namespace, rand.String(5))
 
@@ -185,6 +208,9 @@ func (f *infraTestFixture) setupInfraTestEnvironment(ctx context.Context, t *tes
 			GlobalManagementAPI: fmt.Sprintf("https://global-api.%s.%s.%s", *org, *zone, *labURL),
 			Zones:               zones,
 		},
+	}
+	for _, mutate := range mutateOrgConfig {
+		mutate(gdchCloudProfile.OrgConfig)
 	}
 	cluster := &extensionsv1alpha1.Cluster{
 		TypeMeta: metav1.TypeMeta{},
@@ -1148,4 +1174,171 @@ func splitNodeCIDRToZones(t *testing.T, nodeCIDR string, availableZones []string
 	}
 
 	return zones
+}
+
+// rejectedNodeCIDR is the node CIDR of the Infrastructures that the config validator rejects.
+// It is never allocated, because nothing is created in GDC for them.
+const rejectedNodeCIDR = "10.255.255.248/29"
+
+// newRejectedInfrastructure returns an Infrastructure with a well-formed config in the test zone
+// and a parent subnet in parentProject. The tests that use it expect the config validator to
+// reject it for its service account or its parent subnet project.
+func (f *infraTestFixture) newRejectedInfrastructure(t *testing.T, namespace, saSecretName, parentProject string) *extensionsv1alpha1.Infrastructure {
+	t.Helper()
+	return &extensionsv1alpha1.Infrastructure{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("rej-infra-%s-%s", *commitHash, rand.String(5)),
+			Namespace: namespace,
+		},
+		Spec: extensionsv1alpha1.InfrastructureSpec{
+			DefaultSpec: extensionsv1alpha1.DefaultSpec{
+				Type: "gdch",
+				ProviderConfig: &runtime.RawExtension{
+					Raw: encode(t, &v1alpha1.InfrastructureConfig{
+						Networks: v1alpha1.NetworkConfig{
+							ParentReference: &v1alpha1.SubnetReference{
+								Name:      "parent-subnet-of-rejected-infrastructure",
+								Namespace: ptr.To(parentProject),
+								Type:      "SingleSubnet",
+							},
+							NodeCIDR: rejectedNodeCIDR,
+							Zones:    splitNodeCIDRToZones(t, rejectedNodeCIDR, []string{*zone}),
+						},
+					}),
+				},
+			},
+			SecretRef: corev1.SecretReference{
+				Name:      saSecretName,
+				Namespace: namespace,
+			},
+		},
+	}
+}
+
+// testRejectsTokenURIOutsideOrganization verifies that an Infrastructure whose service account
+// has a token_uri host outside the organization's domain is rejected as a configuration problem
+// before anything is created in GDC, and that it can still be deleted.
+func (f *infraTestFixture) testRejectsTokenURIOutsideOrganization(ctx context.Context, t *testing.T, namespace string) {
+	// Arrange: a secret that has the outside host from the start, so that the controller can
+	// never read the real token_uri for this Infrastructure.
+	outsideKey, err := serviceAccountJSON(tokenURIOutsideOrganization)
+	if err != nil {
+		t.Fatalf("cannot build service account with outside token_uri: %v", err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sa-outside-" + ptr.Deref(commitHash, "") + "-" + rand.String(5),
+			Namespace: namespace,
+		},
+		Data: map[string][]byte{"serviceaccount.json": outsideKey},
+	}
+	if err := f.vucClient.Create(ctx, secret); err != nil {
+		t.Fatalf("unable to create Secret with outside token_uri: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := f.vucClient.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("unable to delete Secret with outside token_uri: %v", err)
+		}
+	})
+
+	// Action: Create Infrastructure resource
+	infra := f.newRejectedInfrastructure(t, namespace, secret.Name, f.project)
+	if err := f.vucClient.Create(ctx, infra); err != nil {
+		t.Fatalf("cannot create infrastructure object %v", err)
+	}
+	t.Cleanup(func() {
+		// Deleting needs a key that can authenticate. The deletion is started first, so that
+		// the controller cannot reconcile the Infrastructure once the secret has the real key.
+		if err := f.vucClient.Delete(ctx, infra); err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("cannot delete infrastructure object %v", err)
+		}
+		realKey, err := serviceAccountJSON("")
+		if err != nil {
+			t.Errorf("cannot read service account: %v", err)
+		} else {
+			patch := client.MergeFrom(secret.DeepCopy())
+			secret.Data["serviceaccount.json"] = realKey
+			if err := f.vucClient.Patch(ctx, secret, patch); err != nil {
+				t.Errorf("cannot restore the service account in the Secret: %v", err)
+			}
+		}
+		f.cleanupInfraCR(ctx, t, infra)
+	})
+
+	// Assert: rejected as a configuration problem that names the host, without the key
+	lastError := f.waitForInfrastructureError(ctx, t, infra)
+	f.assertConfigurationProblem(t, lastError, `token_uri host "sts.outside-the-organization.invalid"`)
+	if strings.Contains(lastError.Description, "PRIVATE KEY") {
+		t.Errorf("LastError must not contain the private key")
+	}
+
+	// Assert: nothing was created in GDC
+	f.assertNoRootSubnet(ctx, t, infra)
+}
+
+// testRejectsParentSubnetProjectNotAllowed verifies that, once the CloudProfile sets
+// orgConfig.allowedParentSubnetProjects, an Infrastructure whose parent subnet is in a project
+// that is neither listed nor the shoot's own is rejected as a configuration problem before
+// anything is created in GDC, and that it can still be deleted.
+func (f *infraTestFixture) testRejectsParentSubnetProjectNotAllowed(ctx context.Context, t *testing.T, namespace, saSecretName string) {
+	// Action: Create Infrastructure resource
+	infra := f.newRejectedInfrastructure(t, namespace, saSecretName, "other-parent-project")
+	if err := f.vucClient.Create(ctx, infra); err != nil {
+		t.Fatalf("cannot create infrastructure object %v", err)
+	}
+	t.Cleanup(func() { f.cleanupInfraCR(ctx, t, infra) })
+
+	// Assert: rejected as a configuration problem that names the project
+	lastError := f.waitForInfrastructureError(ctx, t, infra)
+	f.assertConfigurationProblem(t, lastError, `parent subnet project "other-parent-project" is not allowed`)
+
+	// Assert: nothing was created in GDC
+	f.assertNoRootSubnet(ctx, t, infra)
+}
+
+// waitForInfrastructureError waits until the last operation of the Infrastructure is in the
+// Error state and returns its last error.
+func (f *infraTestFixture) waitForInfrastructureError(ctx context.Context, t *testing.T, infra *extensionsv1alpha1.Infrastructure) *gardencorev1beta1.LastError {
+	t.Helper()
+	if err := wait.PollUntilContextTimeout(ctx, 3*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
+		if err := f.vucClient.Get(ctx, client.ObjectKeyFromObject(infra), infra); err != nil {
+			return false, nil
+		}
+		lastOperation := ptr.Deref(infra.Status.LastOperation, gardencorev1beta1.LastOperation{})
+		if lastOperation.State == gardencorev1beta1.LastOperationStateSucceeded {
+			return false, fmt.Errorf("infrastructure %q was reconciled successfully, but must be rejected", infra.Name)
+		}
+		return lastOperation.State == gardencorev1beta1.LastOperationStateError && infra.Status.LastError != nil, nil
+	}); err != nil {
+		t.Fatalf("Infrastructure %q did not report an error: %v", infra.Name, err)
+	}
+	t.Logf("Infrastructure %q was rejected: codes %v, %q", infra.Name, infra.Status.LastError.Codes, infra.Status.LastError.Description)
+	return infra.Status.LastError
+}
+
+// assertConfigurationProblem verifies that lastError has the error code of a configuration
+// problem and that its description contains wantDescription.
+func (f *infraTestFixture) assertConfigurationProblem(t *testing.T, lastError *gardencorev1beta1.LastError, wantDescription string) {
+	t.Helper()
+	hasCode := false
+	for _, code := range lastError.Codes {
+		if code == gardencorev1beta1.ErrorConfigurationProblem {
+			hasCode = true
+		}
+	}
+	if !hasCode {
+		t.Errorf("LastError codes = %v, want them to include %q", lastError.Codes, gardencorev1beta1.ErrorConfigurationProblem)
+	}
+	if !strings.Contains(lastError.Description, wantDescription) {
+		t.Errorf("LastError description = %q, want it to contain %q", lastError.Description, wantDescription)
+	}
+}
+
+// assertNoRootSubnet verifies that the global root subnet of the Infrastructure does not exist.
+func (f *infraTestFixture) assertNoRootSubnet(ctx context.Context, t *testing.T, infra *extensionsv1alpha1.Infrastructure) {
+	t.Helper()
+	err := f.globalClient.Get(ctx, client.ObjectKey{Name: infra.Name, Namespace: f.project}, &ipamglobalv1.Subnet{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("global root subnet %q must not exist for a rejected Infrastructure, got error %v", infra.Name, err)
+	}
 }
