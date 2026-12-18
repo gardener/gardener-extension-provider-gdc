@@ -23,6 +23,7 @@ import (
 	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -44,7 +45,7 @@ func NewCloudProfileValidator(mgr manager.Manager) extensionswebhook.Validator {
 var cpProviderConfigPath = specPath.Child("providerConfig")
 
 // Validate validates the given cloud profile objects.
-func (cp *cloudProfile) Validate(_ context.Context, newObj, _ client.Object) error {
+func (cp *cloudProfile) Validate(_ context.Context, newObj, oldObj client.Object) error {
 	cloudProfile, ok := newObj.(*core.CloudProfile)
 	if !ok {
 		return fmt.Errorf("wrong object type %T", newObj)
@@ -63,7 +64,15 @@ func (cp *cloudProfile) Validate(_ context.Context, newObj, _ client.Object) err
 		return err
 	}
 
-	return validation.ValidateCloudProfileConfig(cpConfig, cloudProfile.Spec.MachineImages, cpProviderConfigPath, allowedRegions).ToAggregate()
+	// Image references that the profile already contains are not validated again on update.
+	var oldImageRefs sets.Set[string]
+	if oldProfile, ok := oldObj.(*core.CloudProfile); ok && oldProfile.Spec.ProviderConfig != nil {
+		if oldConfig, err := DecodeCloudProfileConfig(cp.decoder, oldProfile.Spec.ProviderConfig); err == nil {
+			oldImageRefs = validation.MachineImageRefs(oldConfig)
+		}
+	}
+
+	return validation.ValidateCloudProfileConfig(cpConfig, cloudProfile.Spec.MachineImages, cpProviderConfigPath, allowedRegions, oldImageRefs).ToAggregate()
 }
 
 func getAllowedRegions(profile interface{}) (map[string]bool, error) {

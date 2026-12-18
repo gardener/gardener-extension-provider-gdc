@@ -83,12 +83,16 @@ func (a *actuator) Reconcile(ctx context.Context, log logr.Logger, bastion *exte
 			return fmt.Errorf("failed to store status.providerStatus for zone: %s :%w", zone, err)
 		}
 	}
+	if cp.OrgConfig == nil {
+		return fmt.Errorf("cloud profile orgConfig is not set")
+	}
 	orgClusterCfg, err := getOrgConfig(cp, zone)
 
 	if err != nil {
 		return fmt.Errorf("error getting org cluster config: %w", err)
 	}
-	kubeClient, project, err := a.getClientAndProject(ctx, a.client, orgClusterCfg, secretReference, a.client.Scheme())
+	// The token_uri host of the shoot's service account is checked here and not on Delete.
+	kubeClient, project, err := a.getClientAndProject(ctx, a.client, orgClusterCfg, secretReference, a.client.Scheme(), cp.OrgConfig)
 	if err != nil {
 		return fmt.Errorf("error creating kube client: %w", err)
 	}

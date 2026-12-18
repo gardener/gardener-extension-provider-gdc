@@ -18,16 +18,16 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	extensionswebhook "github.com/gardener/gardener/extensions/pkg/webhook"
 	"github.com/gardener/gardener/pkg/apis/core"
+	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
 	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
-
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/util/sets"
-
-	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -36,16 +36,20 @@ import (
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc/validation"
 )
 
+const defaultMachineImageProject = "vm-system"
+
 type namespacedCloudProfile struct {
-	client  client.Client
-	decoder runtime.Decoder
+	client         client.Client
+	decoder        runtime.Decoder
+	lenientDecoder runtime.Decoder
 }
 
 // NewNamespacedCloudProfileValidator returns a new instance of a NamespacedCloudProfile validator.
 func NewNamespacedCloudProfileValidator(mgr manager.Manager) extensionswebhook.Validator {
 	return &namespacedCloudProfile{
-		client:  mgr.GetClient(),
-		decoder: serializer.NewCodecFactory(mgr.GetScheme(), serializer.EnableStrict).UniversalDecoder(),
+		client:         mgr.GetClient(),
+		decoder:        serializer.NewCodecFactory(mgr.GetScheme(), serializer.EnableStrict).UniversalDecoder(),
+		lenientDecoder: serializer.NewCodecFactory(mgr.GetScheme()).UniversalDecoder(),
 	}
 }
 
@@ -66,16 +70,23 @@ func (ncp *namespacedCloudProfile) Validate(ctx context.Context, newObj, oldObj 
 		return ValidateNamespacedCloudProfileDeletion(ctx, ncp.client, newProfile)
 	}
 
-	if err := ncp.validateCreate(ctx, newProfile); err != nil {
+	// Image references that the profile already contains are not validated again on update.
+	var oldImageRefs sets.Set[string]
+	oldProfile, isUpdate := oldObj.(*core.NamespacedCloudProfile)
+	if oldObj != nil && !isUpdate {
+		return fmt.Errorf("wrong object type %T for old object", oldObj)
+	}
+	if isUpdate && oldProfile.Spec.ProviderConfig != nil {
+		if oldConfig, err := DecodeCloudProfileConfig(ncp.lenientDecoder, oldProfile.Spec.ProviderConfig); err == nil {
+			oldImageRefs = validation.MachineImageRefs(oldConfig)
+		}
+	}
+
+	if err := ncp.validateCreate(ctx, newProfile, oldImageRefs); err != nil {
 		return fmt.Errorf("invalid new namespacedCloudProfile: %w", err)
 	}
 
-	if oldObj != nil {
-		// Validate Update
-		oldProfile, ok := oldObj.(*core.NamespacedCloudProfile)
-		if !ok {
-			return fmt.Errorf("wrong object type %T for old object", oldObj)
-		}
+	if isUpdate {
 		return ncp.validateUpdate(ctx, oldProfile, newProfile)
 	}
 	return nil
@@ -122,7 +133,7 @@ func (ncp *namespacedCloudProfile) validateUpdate(ctx context.Context, oldProfil
 	return allErrors.ToAggregate()
 }
 
-func (ncp *namespacedCloudProfile) validateCreate(ctx context.Context, profile *core.NamespacedCloudProfile) error {
+func (ncp *namespacedCloudProfile) validateCreate(ctx context.Context, profile *core.NamespacedCloudProfile, oldImageRefs sets.Set[string]) error {
 	v1beta1ParentProfile, err := ncp.getParentProfiles(ctx, profile.Spec.Parent, ncpParentPath)
 	if err != nil {
 		return err
@@ -138,14 +149,39 @@ func (ncp *namespacedCloudProfile) validateCreate(ctx context.Context, profile *
 		if err != nil {
 			return err
 		}
+		var parentProviderConfig *gdc.CloudProfileConfig
+		if v1beta1ParentProfile.Spec.ProviderConfig != nil {
+			parentProviderConfig, err = DecodeCloudProfileConfig(ncp.lenientDecoder, v1beta1ParentProfile.Spec.ProviderConfig)
+			if err != nil {
+				return fmt.Errorf("failed to decode parent CloudProfile %q providerConfig: %w", v1beta1ParentProfile.Name, err)
+			}
+		}
+		allowedImageProjects := allowedMachineImageProjects(parentProviderConfig)
 		allErrs = append(allErrs, validation.ValidateOrgConfig(providerConfig, ncpProviderConfigPath.Child("orgConfig"), allowedRegions)...)
-		allErrs = append(allErrs, validateMachineImages(providerConfig, profile.Spec.MachineImages, v1beta1ParentProfile, ncpProviderConfigPath)...)
+		allErrs = append(allErrs, validateMachineImages(providerConfig, profile.Spec.MachineImages, v1beta1ParentProfile, allowedImageProjects, oldImageRefs, ncpProviderConfigPath)...)
 	}
 
 	return allErrs.ToAggregate()
 }
 
-func validateMachineImages(providerConfig *gdc.CloudProfileConfig, specMachineImages []core.MachineImage, parentProfile *gardencorev1beta1.CloudProfile, fldPath *field.Path) field.ErrorList {
+// allowedMachineImageProjects returns the projects a NamespacedCloudProfile may reference for machine
+// images, or nil if the parent CloudProfile does not set orgConfig.allowedImageProjects and therefore
+// does not restrict them.
+func allowedMachineImageProjects(parentProviderConfig *gdc.CloudProfileConfig) sets.Set[string] {
+	if parentProviderConfig == nil || parentProviderConfig.OrgConfig == nil || len(parentProviderConfig.OrgConfig.AllowedImageProjects) == 0 {
+		return nil
+	}
+	allowed := sets.New(defaultMachineImageProject)
+	allowed.Insert(parentProviderConfig.OrgConfig.AllowedImageProjects...)
+	for _, img := range parentProviderConfig.MachineImages {
+		if img.Project != "" {
+			allowed.Insert(img.Project)
+		}
+	}
+	return allowed
+}
+
+func validateMachineImages(providerConfig *gdc.CloudProfileConfig, specMachineImages []core.MachineImage, parentProfile *gardencorev1beta1.CloudProfile, allowedImageProjects, oldImageRefs sets.Set[string], fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 
 	// Build a map of the machine images defined in the providerConfig for fast lookup.
@@ -210,6 +246,23 @@ func validateMachineImages(providerConfig *gdc.CloudProfileConfig, specMachineIm
 	if providerConfig != nil {
 		for imageIdx, machineImage := range providerConfig.MachineImages {
 			imageFldPath := fldPath.Index(imageIdx)
+
+			// Validate Project namespace against the allowed image project set.
+			if machineImage.Project != "" {
+				if errs := k8svalidation.IsDNS1123Label(machineImage.Project); len(errs) > 0 {
+					allErrs = append(allErrs, field.Invalid(
+						imageFldPath.Child("project"),
+						machineImage.Project,
+						fmt.Sprintf("must be a DNS-1123 label: %s", strings.Join(errs, "; ")),
+					))
+				} else if allowedImageProjects != nil && !allowedImageProjects.Has(machineImage.Project) {
+					allErrs = append(allErrs, field.Forbidden(
+						imageFldPath.Child("project"),
+						fmt.Sprintf("machine image project %q is not allowed; must be empty, %q, or explicitly allowed by the parent CloudProfile", machineImage.Project, defaultMachineImageProject),
+					))
+				}
+			}
+
 			// Check that the providerConfig machine image version is not already defined in the parent CloudProfile.
 			if parentVersions, exists := parentSpecImages[machineImage.Name]; exists {
 				for versionIdx, version := range machineImage.Versions {
@@ -244,9 +297,23 @@ func validateMachineImages(providerConfig *gdc.CloudProfileConfig, specMachineIm
 					))
 				}
 
+				// Validate image reference and capability flavor image references.
+				if len(version.CapabilityFlavors) == 0 || len(version.Image) > 0 {
+					allErrs = append(allErrs, validation.ValidateMachineImageRef(version.Image, oldImageRefs, versionFldPath.Child("image"))...)
+				}
+				for flavorIdx, flavor := range version.CapabilityFlavors {
+					// A flavor needs no image of its own when the version has one.
+					if flavor.Image == "" && version.Image != "" {
+						continue
+					}
+					allErrs = append(allErrs, validation.ValidateMachineImageRef(flavor.Image, oldImageRefs, versionFldPath.Child("capabilityFlavors").Index(flavorIdx).Child("image"))...)
+				}
+
 				// Validate architecture
-				if version.Architecture == nil || !slices.Contains(v1beta1constants.ValidArchitectures, *version.Architecture) {
-					allErrs = append(allErrs, field.NotSupported(versionFldPath.Child("architecture"), version.Architecture, v1beta1constants.ValidArchitectures))
+				if version.Architecture == nil {
+					allErrs = append(allErrs, field.NotSupported(versionFldPath.Child("architecture"), "", v1beta1constants.ValidArchitectures))
+				} else if !slices.Contains(v1beta1constants.ValidArchitectures, *version.Architecture) {
+					allErrs = append(allErrs, field.NotSupported(versionFldPath.Child("architecture"), *version.Architecture, v1beta1constants.ValidArchitectures))
 				}
 			}
 		}
