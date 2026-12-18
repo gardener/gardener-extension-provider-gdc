@@ -19,8 +19,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,6 +59,8 @@ type bastionTestFixture struct {
 	*commonTestFixture
 
 	bastionNamespace string
+	// tokenURI replaces the token_uri of the service account in the cloudprovider secret, if set.
+	tokenURI string
 }
 
 // test runs the Bastion test suite.
@@ -101,6 +103,59 @@ func (f *bastionTestFixture) test(t *testing.T) {
 		f.assertBastionNetworkPolicy(ctx, t, bastion)
 	})
 
+	t.Run("RejectsTokenURIOutsideOrganization", func(t *testing.T) {
+		// Arrange: a second shoot namespace whose service account has a token_uri host outside
+		// the organization's domain from the start, so that the controller can never read the
+		// real token_uri for this Bastion.
+		rejected := *f
+		rejected.bastionNamespace = f.bastionNamespace + "-tok"
+		rejected.tokenURI = tokenURIOutsideOrganization
+		rejected.ensureClusterAndDependencies(ctx, t)
+
+		bastion := rejected.createBastionObject()
+		bastion.Name = "bastion-tok-" + *commitHash
+
+		// Action: Create Bastion resource
+		if err := f.vucClient.Create(ctx, bastion); err != nil {
+			t.Fatalf("cannot create bastion object %v", err)
+		}
+		t.Cleanup(func() {
+			// Deleting needs a key that can authenticate. The deletion is started first, so that
+			// the controller cannot reconcile the Bastion once the secret has the real key.
+			if err := f.vucClient.Delete(ctx, bastion); err != nil && !apierrors.IsNotFound(err) {
+				t.Errorf("cannot delete bastion object %v", err)
+			}
+			if err := rejected.restoreCloudProviderSecret(ctx); err != nil {
+				t.Errorf("cannot restore the service account in the cloudprovider secret: %v", err)
+			}
+			if err := rejected.cleanupBastion(ctx, bastion); err != nil {
+				t.Errorf("failed to cleanup bastion: %v", err)
+			}
+		})
+
+		// Assert: Bastion reports the rejected host
+		wantDescription := `token_uri host "sts.outside-the-organization.invalid"`
+		if err := wait.PollUntilContextTimeout(ctx, 3*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
+			if err := f.vucClient.Get(ctx, client.ObjectKeyFromObject(bastion), bastion); err != nil {
+				return false, nil
+			}
+			lastOperation := ptr.Deref(bastion.Status.LastOperation, gardencorev1beta1.LastOperation{})
+			if lastOperation.State == gardencorev1beta1.LastOperationStateSucceeded {
+				return false, fmt.Errorf("bastion %q was reconciled successfully, but must be rejected", bastion.Name)
+			}
+			description := ptr.Deref(bastion.Status.LastError, gardencorev1beta1.LastError{}).Description
+			t.Logf("Waiting for %q to be rejected, LastError: %q", bastion.Name, description)
+			return strings.Contains(description, wantDescription), nil
+		}); err != nil {
+			t.Fatalf("Bastion did not report an error that contains %q: %v", wantDescription, err)
+		}
+
+		// Assert: no VirtualMachine was created in GDC
+		vmName := bastioncontroller.VMName(bastion.Name)
+		if err := f.mgmtClient.Get(ctx, client.ObjectKey{Namespace: f.project, Name: vmName}, &vmv1.VirtualMachine{}); !apierrors.IsNotFound(err) {
+			t.Errorf("VirtualMachine %q must not exist for a rejected Bastion, got error %v", vmName, err)
+		}
+	})
 }
 
 // createBastionObject creates a Bastion object with a unique name.
@@ -442,9 +497,9 @@ func (f *bastionTestFixture) cleanupCluster(ctx context.Context, t *testing.T) {
 
 // createCloudProviderSecret creates the cloudprovider secret containing the service account.
 func (f *bastionTestFixture) createCloudProviderSecret(ctx context.Context) error {
-	sa, err := os.ReadFile(*safile)
+	sa, err := serviceAccountJSON(f.tokenURI)
 	if err != nil {
-		return fmt.Errorf("cannot read service account file: %w", err)
+		return err
 	}
 	providerSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -461,6 +516,22 @@ func (f *bastionTestFixture) createCloudProviderSecret(ctx context.Context) erro
 		}
 	}
 	return nil
+}
+
+// restoreCloudProviderSecret puts the service account of the test, with its own token_uri,
+// into the cloudprovider secret.
+func (f *bastionTestFixture) restoreCloudProviderSecret(ctx context.Context) error {
+	sa, err := serviceAccountJSON("")
+	if err != nil {
+		return err
+	}
+	providerSecret := &corev1.Secret{}
+	if err := f.vucClient.Get(ctx, client.ObjectKey{Namespace: f.bastionNamespace, Name: "cloudprovider"}, providerSecret); err != nil {
+		return fmt.Errorf("cannot get provider secret: %w", err)
+	}
+	patch := client.MergeFrom(providerSecret.DeepCopy())
+	providerSecret.Data["serviceaccount.json"] = sa
+	return f.vucClient.Patch(ctx, providerSecret, patch)
 }
 
 func (f *bastionTestFixture) createTestNamespace(ctx context.Context) error {

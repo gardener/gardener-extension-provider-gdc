@@ -839,3 +839,27 @@ func dumpPodLogsOnFailure(t *testing.T, ctx context.Context, kubeconfigPath, nam
 	}
 	t.Log("--- END OF POD LOGS DUMP ---")
 }
+
+// tokenURIOutsideOrganization is a service account token_uri whose host is outside the
+// organization's domain. The .invalid TLD never resolves, so no request can reach the host.
+const tokenURIOutsideOrganization = "https://sts.outside-the-organization.invalid/authenticate"
+
+// serviceAccountJSON returns the service account key of the test. A non-empty tokenURI
+// replaces its token_uri.
+func serviceAccountJSON(tokenURI string) ([]byte, error) {
+	sa, err := os.ReadFile(*safile)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read service account file: %w", err)
+	}
+	if tokenURI == "" {
+		return sa, nil
+	}
+	fields := map[string]json.RawMessage{}
+	if err := json.Unmarshal(sa, &fields); err != nil {
+		return nil, fmt.Errorf("cannot parse service account file: %w", err)
+	}
+	if fields["token_uri"], err = json.Marshal(tokenURI); err != nil {
+		return nil, fmt.Errorf("cannot encode token_uri: %w", err)
+	}
+	return json.Marshal(fields)
+}
