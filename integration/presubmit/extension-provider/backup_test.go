@@ -36,6 +36,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/session"
 	awss3 "github.com/aws/aws-sdk-go/service/s3"
 	gardencorev1beta1 "github.com/gardener/gardener/pkg/apis/core/v1beta1"
+	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	extensionsv1alpha1 "github.com/gardener/gardener/pkg/apis/extensions/v1alpha1"
 	globalv1 "github.com/googlecloudplatform/google-distributed-cloud-apis/pkg/apis/public/global/object/v1"
 	objectv1 "github.com/googlecloudplatform/google-distributed-cloud-apis/pkg/apis/public/object/v1"
@@ -43,6 +44,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/utils/ptr"
@@ -50,9 +52,11 @@ import (
 
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
+	gdcconstants "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/constants"
 	gdcs3 "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/s3"
 	"github.com/gardener/gardener-extension-provider-gdc/integration/pkg/kubernetes"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc/v1alpha1"
+	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/gdc/storage"
 )
 
@@ -135,6 +139,10 @@ func (f *backupTestFixture) test(t *testing.T) {
 			Namespace: globalSecret.Namespace,
 		})
 	})
+
+	t.Run("BackupBucketWithInvalidOrgClusterURL", func(t *testing.T) {
+		f.testBackupBucketWithInvalidOrgClusterURL(t, ctx, sa, zonalGDCHConfig)
+	})
 }
 
 func (f *backupTestFixture) testBackupBucketCreation(t *testing.T, ctx context.Context, secretRef corev1.SecretReference) {
@@ -194,6 +202,89 @@ func (f *backupTestFixture) testBackupBucketCreation(t *testing.T, ctx context.C
 		return false
 	}); err != nil {
 		t.Errorf("GDC Bucket %s is not Ready in %d minutes: %v", backupBucketName, int(zonalBucketTimeout.Minutes()), err)
+	}
+
+	// Assert generated backup secret excludes org API credentials from backup_secret.json
+	// and BackupEntry reconciliation strips org API credentials from shoot etcd-backup secret.
+	updatedBackupBucket := &extensionsv1alpha1.BackupBucket{}
+	if err := f.vucClient.Get(ctx, client.ObjectKey{Name: backupBucketName}, updatedBackupBucket); err != nil {
+		t.Fatalf("failed to fetch reconciled BackupBucket %q: %v", backupBucketName, err)
+	}
+	if updatedBackupBucket.Status.GeneratedSecretRef == nil {
+		t.Fatalf("BackupBucket %q status.generatedSecretRef is nil", backupBucketName)
+	}
+	generatedSecret := &corev1.Secret{}
+	if err := f.vucClient.Get(ctx, client.ObjectKey{
+		Namespace: updatedBackupBucket.Status.GeneratedSecretRef.Namespace,
+		Name:      updatedBackupBucket.Status.GeneratedSecretRef.Name,
+	}, generatedSecret); err != nil {
+		t.Fatalf("failed to fetch generated backup secret %s/%s: %v",
+			updatedBackupBucket.Status.GeneratedSecretRef.Namespace, updatedBackupBucket.Status.GeneratedSecretRef.Name, err)
+	}
+	assertBackupSecretJSONHasNoOrgCredentials(t, generatedSecret.Data[gdc.BackupSecretJSONField])
+
+	shootNamespace := "shoot--backup--" + *commitHash
+	shootNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: shootNamespace}}
+	if err := f.vucClient.Create(ctx, shootNS); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("failed to create temporary shoot namespace %q: %v", shootNamespace, err)
+	}
+	t.Cleanup(func() {
+		if err := f.vucClient.Delete(ctx, shootNS); err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("failed to delete temporary shoot namespace %q: %v", shootNamespace, err)
+		}
+	})
+
+	entryName := shootNamespace + "--uid"
+	f.testBackupEntryCreation(t, ctx, entryName, backupBucketName, *updatedBackupBucket.Status.GeneratedSecretRef)
+
+	etcdBackupSecret := &corev1.Secret{}
+	if err := f.vucClient.Get(ctx, client.ObjectKey{
+		Namespace: shootNamespace,
+		Name:      v1beta1constants.BackupSecretName,
+	}, etcdBackupSecret); err != nil {
+		t.Fatalf("failed to fetch shoot etcd-backup secret %s/%s: %v", shootNamespace, v1beta1constants.BackupSecretName, err)
+	}
+	if _, exists := etcdBackupSecret.Data[gdcconstants.ServiceAccountJSONField]; exists {
+		t.Errorf("shoot etcd-backup secret %s/%s must not contain %q", shootNamespace, v1beta1constants.BackupSecretName, gdcconstants.ServiceAccountJSONField)
+	}
+	if _, exists := etcdBackupSecret.Data[gdcconstants.GDCHConfigJSONField]; exists {
+		t.Errorf("shoot etcd-backup secret %s/%s must not contain %q", shootNamespace, v1beta1constants.BackupSecretName, gdcconstants.GDCHConfigJSONField)
+	}
+	for _, requiredKey := range []string{
+		gdc.AccessKeyIDField,
+		gdc.SecretAccessKeyField,
+		"endpoint",
+		"region",
+		"trustedCaCert",
+		gdc.BackupSecretJSONField,
+		v1beta1constants.DataKeyBackupBucketName,
+	} {
+		if len(etcdBackupSecret.Data[requiredKey]) == 0 {
+			t.Errorf("shoot etcd-backup secret %s/%s missing required key %q", shootNamespace, v1beta1constants.BackupSecretName, requiredKey)
+		}
+	}
+	assertBackupSecretJSONHasNoOrgCredentials(t, etcdBackupSecret.Data[gdc.BackupSecretJSONField])
+}
+
+func assertBackupSecretJSONHasNoOrgCredentials(t *testing.T, raw []byte) {
+	t.Helper()
+	if len(raw) == 0 {
+		t.Fatalf("%s is empty", gdc.BackupSecretJSONField)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("failed to unmarshal %s: %v", gdc.BackupSecretJSONField, err)
+	}
+	if _, exists := payload[gdcconstants.ServiceAccountJSONField]; exists {
+		t.Errorf("%s must not contain %q", gdc.BackupSecretJSONField, gdcconstants.ServiceAccountJSONField)
+	}
+	if _, exists := payload[gdcconstants.GDCHConfigJSONField]; exists {
+		t.Errorf("%s must not contain %q", gdc.BackupSecretJSONField, gdcconstants.GDCHConfigJSONField)
+	}
+	for _, requiredKey := range []string{gdc.AccessKeyIDField, gdc.SecretAccessKeyField, "endpoint", "region", "trustedCaCert"} {
+		if v, ok := payload[requiredKey].(string); !ok || v == "" {
+			t.Errorf("%s missing required non-empty key %q", gdc.BackupSecretJSONField, requiredKey)
+		}
 	}
 }
 
@@ -282,6 +373,153 @@ func (f *backupTestFixture) testDualZoneBackupBucketCreation(t *testing.T, ctx c
 	}); err != nil {
 		t.Errorf("GDC DualZone Bucket %s is not Ready in %d minutes: %v", backupBucketName, int(dualZoneBucketTimeout.Minutes()), err)
 	}
+}
+
+// testBackupBucketWithInvalidOrgClusterURL verifies that a zonal BackupBucket is rejected when the orgClusterURL
+// of its gdch-config contains the management-kube label only as a substring of the first host label.
+// The Secret holds the invalid URL from the start and the host is under the reserved .invalid TLD, so the
+// controller cannot reach any endpoint with it and no GDC resource is created.
+func (f *backupTestFixture) testBackupBucketWithInvalidOrgClusterURL(t *testing.T, ctx context.Context, sa []byte, validGDCHConfig *gdcclient.OrgClusterConfig) {
+	suffix := rand.String(5)
+	invalidGDCHConfig := &gdcclient.OrgClusterConfig{
+		OrgClusterURL: "https://not-management-kube.apiserver.presubmit.invalid",
+		CAData:        validGDCHConfig.CAData,
+	}
+	invalidSecret, err := f.createBackupSecret(ctx, t, sa, "sa-backup-invalid-url-"+suffix+"-", invalidGDCHConfig)
+	if err != nil {
+		t.Fatalf("unable to create Secret with invalid orgClusterURL %v", err)
+	}
+	t.Cleanup(func() {
+		if err := f.vucClient.Delete(ctx, invalidSecret); err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("unable to delete Secret %q with invalid orgClusterURL %v", invalidSecret.Name, err)
+		}
+	})
+
+	// Action: create zonal BackupBucket. The name is unique for this run because the cleanup lets the
+	// controller delete the GDC Bucket of this name (which never exists) with valid credentials.
+	backupBucketName := "invalid-url-backupbucket-" + *commitHash + "-" + suffix
+	backupBucket := &extensionsv1alpha1.BackupBucket{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: backupBucketName,
+		},
+		Spec: extensionsv1alpha1.BackupBucketSpec{
+			DefaultSpec: extensionsv1alpha1.DefaultSpec{
+				Type: "gdch",
+			},
+			Region: *region,
+			SecretRef: corev1.SecretReference{
+				Name:      invalidSecret.Name,
+				Namespace: invalidSecret.Namespace,
+			},
+		},
+	}
+	if err := f.vucClient.Create(ctx, backupBucket); err != nil {
+		t.Fatalf("failed to create BackupBucket %q, %v", backupBucket.Name, err)
+	}
+	t.Cleanup(func() {
+		f.deleteBackupBucketWithInvalidOrgClusterURL(t, ctx, backupBucket.Name, client.ObjectKeyFromObject(invalidSecret), validGDCHConfig)
+	})
+
+	// Assert: BackupBucket is in Error state with the orgClusterURL validation error. Without the validation the
+	// controller would try to connect to the host, and the error would be a connection error instead.
+	wantErrors := []string{
+		"invalid gdch-config for zonal bucket " + backupBucketName,
+		"must use 'management-kube'",
+	}
+	var prevState gardencorev1beta1.LastOperationState
+	var prevErr string
+	if err := wait.PollUntilContextTimeout(ctx, fastPollingInterval, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		current := &extensionsv1alpha1.BackupBucket{}
+		if err := f.vucClient.Get(ctx, client.ObjectKeyFromObject(backupBucket), current); err != nil {
+			t.Logf("transient error polling BackupBucket %q (will retry): %v", backupBucket.Name, err)
+			return false, nil
+		}
+		state := ptr.Deref(current.Status.LastOperation, gardencorev1beta1.LastOperation{}).State
+		lastErr := ptr.Deref(current.Status.LastError, gardencorev1beta1.LastError{}).Description
+		if state != prevState || lastErr != prevErr {
+			t.Logf("Waiting for %q, State: %q, LastError: %q", current.Name, state, lastErr)
+			prevState, prevErr = state, lastErr
+		}
+		if state == gardencorev1beta1.LastOperationStateSucceeded {
+			return false, fmt.Errorf("BackupBucket %q was reconciled successfully", current.Name)
+		}
+		if state != gardencorev1beta1.LastOperationStateError {
+			return false, nil
+		}
+		for _, want := range wantErrors {
+			if !strings.Contains(lastErr, want) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("BackupBucket %q with orgClusterURL %q was not rejected with %q: %v (State: %q, LastError: %q)",
+			backupBucket.Name, invalidGDCHConfig.OrgClusterURL, wantErrors, err, prevState, prevErr)
+	}
+}
+
+// deleteBackupBucketWithInvalidOrgClusterURL deletes a BackupBucket whose Secret holds an invalid orgClusterURL.
+// The controller validates the orgClusterURL on deletion too, so the deletion would never finish with this Secret.
+// The deletion is therefore started first, and the Secret gets the valid gdch-config only after the controller
+// has handled the BackupBucket as being deleted: from then on the controller can only run the delete path.
+func (f *backupTestFixture) deleteBackupBucketWithInvalidOrgClusterURL(t *testing.T, ctx context.Context, bucketName string, secretKey client.ObjectKey, validGDCHConfig *gdcclient.OrgClusterConfig) {
+	t.Helper()
+	backupBucket := &extensionsv1alpha1.BackupBucket{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: bucketName,
+		},
+	}
+	deleted := false
+	if err := wait.PollUntilContextTimeout(ctx, fastPollingInterval, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		// Delete is repeated until it is accepted; it does not change an object that is already being deleted.
+		if err := f.vucClient.Delete(ctx, backupBucket); err != nil && !apierrors.IsNotFound(err) {
+			t.Logf("transient error issuing Delete for BackupBucket %q (will retry): %v", bucketName, err)
+			return false, nil
+		}
+		current := &extensionsv1alpha1.BackupBucket{}
+		if err := f.vucClient.Get(ctx, client.ObjectKeyFromObject(backupBucket), current); err != nil {
+			if apierrors.IsNotFound(err) {
+				deleted = true
+				return true, nil
+			}
+			t.Logf("transient error polling BackupBucket %q deletion (will retry): %v", bucketName, err)
+			return false, nil
+		}
+		lastOpType := ptr.Deref(current.Status.LastOperation, gardencorev1beta1.LastOperation{}).Type
+		return current.DeletionTimestamp != nil && lastOpType == gardencorev1beta1.LastOperationTypeDelete, nil
+	}); err != nil {
+		// Without this confirmation the controller might still reconcile the BackupBucket, so the Secret stays invalid.
+		t.Errorf("deletion of BackupBucket %q was not handled by the controller, Secret %s is left unchanged: %v", bucketName, secretKey, err)
+		return
+	}
+	if deleted {
+		return
+	}
+
+	rawConfig, err := json.Marshal(validGDCHConfig)
+	if err != nil {
+		t.Errorf("cannot marshal gdch-config %v", err)
+		return
+	}
+	if err := wait.PollUntilContextTimeout(ctx, fastPollingInterval, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		secret := &corev1.Secret{}
+		if err := f.vucClient.Get(ctx, secretKey, secret); err != nil {
+			t.Logf("transient error getting Secret %s (will retry): %v", secretKey, err)
+			return false, nil
+		}
+		patch := client.MergeFrom(secret.DeepCopy())
+		secret.Data[gdcconstants.GDCHConfigJSONField] = rawConfig
+		if err := f.vucClient.Patch(ctx, secret, patch); err != nil {
+			t.Logf("transient error patching Secret %s (will retry): %v", secretKey, err)
+			return false, nil
+		}
+		return true, nil
+	}); err != nil {
+		t.Errorf("cannot set a valid gdch-config on Secret %s, BackupBucket %q cannot be deleted: %v", secretKey, bucketName, err)
+		return
+	}
+
+	f.deleteBackupBucketAndWait(t, ctx, bucketName, zonalBucketTimeout)
 }
 
 func (f *backupTestFixture) testBackupEntryCreation(t *testing.T, ctx context.Context, name, bucketName string, secretRef corev1.SecretReference) {
@@ -1029,7 +1267,7 @@ func (f *backupTestFixture) newZonalBucketS3Clients(t *testing.T, ctx context.Co
 	if err := json.Unmarshal(sa, serviceAccount); err != nil {
 		t.Fatalf("failed to parse service account JSON: %v", err)
 	}
-	accessKeys, err := storage.GetAccessKeyAndKeyID(ctx, f.mgmtClient, serviceAccount, gdchConfig.OrgClusterURL)
+	accessKeys, err := storage.GetAccessKeyAndKeyID(ctx, f.mgmtClient, serviceAccount, gdchConfig.OrgClusterURL, readyBucket.Spec.StorageClass)
 	if err != nil {
 		t.Fatalf("failed to get bucket access keys: %v", err)
 	}

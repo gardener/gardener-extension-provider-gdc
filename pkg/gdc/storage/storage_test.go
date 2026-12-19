@@ -16,6 +16,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -26,8 +27,11 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -329,10 +333,25 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 	otherSASecret.Name = objectv1.AccessKeySecretNamePrefix + "other-sa"
 	otherSASecret.Annotations[objectv1.SubjectAnnotation] = "another-sa"
 
+	// keySecret returns a copy of base with the given name suffix, storage-class label (none if empty) and access key ID.
+	keySecret := func(base *corev1.Secret, suffix, classLabel, accessKeyID string) *corev1.Secret {
+		s := base.DeepCopy()
+		s.Name = objectv1.AccessKeySecretNamePrefix + suffix
+		if classLabel != "" {
+			s.Labels[objectv1.StorageClassLabel] = classLabel
+		}
+		s.Data[accessKeyIDKey] = []byte(accessKeyID)
+		return s
+	}
+	keysWithID := func(base *corev1.Secret, accessKeyID string) *AccessKeys {
+		return &AccessKeys{AccessKeyID: []byte(accessKeyID), AccessKey: base.Data[accessKeyKey]}
+	}
+
 	testCases := []struct {
 		name                string
 		initialObjects      []client.Object
 		accessibleSecrets   []string // Secrets that the SelfSubjectRulesReview will indicate are accessible
+		storageClass        objectv1.ObjectStorageClass
 		expectedKeys        *AccessKeys
 		expectErr           bool
 		expectedErrContains string
@@ -340,7 +359,7 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 		{
 			name:           "should find keys in project namespace (global cluster scenario)",
 			initialObjects: []client.Object{projectNamespaceSecret, objectStoreNamespaceSecret},
-			// No SelfSubjectRulesReview secrets needed, should be found in project namespace first
+			// SelfSubjectRulesReview names no secret, so the lookup falls through to the project namespace.
 			accessibleSecrets: []string{},
 			expectedKeys: &AccessKeys{
 				AccessKeyID: []byte("globalAccessKeyID"),
@@ -365,9 +384,9 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 			expectErr: false,
 		},
 		{
-			name:           "should find keys using SelfSubjectRulesReview (zonal cluster fallback)",
+			name:           "should find keys using SelfSubjectRulesReview (zonal cluster scenario)",
 			initialObjects: []client.Object{objectStoreNamespaceSecret, otherSASecret},
-			// No secrets in project namespace, SelfSubjectRulesReview will point to the zonal secret
+			// SelfSubjectRulesReview points to the zonal secret, the project namespace is not needed
 			accessibleSecrets: []string{objectStoreNamespaceSecret.Name, otherSASecret.Name},
 			expectedKeys: &AccessKeys{
 				AccessKeyID: []byte(testAccessKeyID),
@@ -387,21 +406,21 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 			},
 			accessibleSecrets:   []string{objectStoreNamespaceSecret.Name, otherSASecret.Name},
 			expectErr:           true,
-			expectedErrContains: "failed to find matching secret to read bucket access keys for service account",
+			expectedErrContains: "no access key secret for service account \"system:serviceaccount:my-namespace:sa\" is among the secrets it may get in namespace \"object-storage-access-keys\"",
 		},
 		{
 			name:                "should return error if no secrets are found",
 			initialObjects:      []client.Object{otherSASecret},
 			accessibleSecrets:   []string{otherSASecret.Name}, // SelfSubjectRulesReview only finds other SA's secret
 			expectErr:           true,
-			expectedErrContains: "failed to find matching secret to read bucket access keys for service account",
+			expectedErrContains: "no access key secret for service account \"system:serviceaccount:my-namespace:sa\" is among the secrets it may get in namespace \"object-storage-access-keys\"",
 		},
 		{
 			name:                "should return error if SelfSubjectRulesReview finds nothing and project namespace is empty",
 			initialObjects:      []client.Object{},
 			accessibleSecrets:   []string{},
 			expectErr:           true,
-			expectedErrContains: "service account \"sa\" has no 'get' permissions on any secrets in namespace \"object-storage-access-keys\"",
+			expectedErrContains: "service account \"sa\" has no 'get' permissions on any secrets in namespace \"object-storage-access-keys\", and no access key secret matches in project namespace \"my-namespace\"",
 		},
 		{
 			name: "should return error if secret is missing access key id",
@@ -440,7 +459,7 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 			},
 			accessibleSecrets:   []string{"not-the-right-prefix"},
 			expectErr:           true,
-			expectedErrContains: "failed to find matching secret to read bucket access keys for service account",
+			expectedErrContains: "no access key secret for service account \"system:serviceaccount:my-namespace:sa\" is among the secrets it may get in namespace \"object-storage-access-keys\"",
 		},
 		{
 			name: "should ignore secrets without the correct label",
@@ -453,7 +472,350 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 			},
 			accessibleSecrets:   []string{objectStoreNamespaceSecret.Name},
 			expectErr:           true,
-			expectedErrContains: "failed to find matching secret to read bucket access keys for service account",
+			expectedErrContains: "no access key secret for service account \"system:serviceaccount:my-namespace:sa\" is among the secrets it may get in namespace \"object-storage-access-keys\"",
+		},
+		{
+			name:           "should use the shared namespace key when keys exist in both namespaces",
+			initialObjects: []client.Object{projectNamespaceSecret, objectStoreNamespaceSecret},
+			// The RBAC-anchored shared namespace is looked up first, so the project namespace key is not used.
+			accessibleSecrets: []string{objectStoreNamespaceSecret.Name},
+			expectedKeys: &AccessKeys{
+				AccessKeyID: []byte(testAccessKeyID),
+				AccessKey:   []byte(testSecretAccessKey),
+			},
+		},
+		{
+			name:           "should fall through to the project namespace when no accessible shared namespace secret matches",
+			initialObjects: []client.Object{projectNamespaceSecret, otherSASecret},
+			// RBAC only names another service account's key in the shared namespace.
+			accessibleSecrets: []string{otherSASecret.Name},
+			expectedKeys: &AccessKeys{
+				AccessKeyID: []byte("globalAccessKeyID"),
+				AccessKey:   []byte("globalSecretAccessKey"),
+			},
+		},
+		{
+			name: "should return error for ambiguous shared namespace keys even if the project namespace has a key",
+			initialObjects: []client.Object{
+				projectNamespaceSecret,
+				keySecret(objectStoreNamespaceSecret, "std-user-222", "", "second"),
+				keySecret(objectStoreNamespaceSecret, "std-user-111", "", "first"),
+			},
+			accessibleSecrets:   []string{objectv1.AccessKeySecretNamePrefix + "std-user-222", objectv1.AccessKeySecretNamePrefix + "std-user-111"},
+			expectErr:           true,
+			expectedErrContains: "failed to get access keys from shared namespace: multiple access key secrets (object-storage-key-std-user-111, object-storage-key-std-user-222) in namespace \"object-storage-access-keys\" can be the key for storage class \"Standard\"",
+		},
+		{
+			name: "should return error for a malformed shared namespace key even if the project namespace has a key",
+			initialObjects: []client.Object{
+				projectNamespaceSecret,
+				func() *corev1.Secret {
+					s := objectStoreNamespaceSecret.DeepCopy()
+					s.Data[accessKeyKey] = []byte{}
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{objectStoreNamespaceSecret.Name},
+			expectErr:           true,
+			expectedErrContains: "failed to get access keys from shared namespace: failed to get data from (secret/key)=(\"object-storage-key-zonal-456\"/\"secret-access-key\"): value is empty",
+		},
+		{
+			name: "should return error for a shared nearline key on a standard bucket even if the project namespace has a standard key",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "std-sa-123", string(objectv1.Standard), "standard"),
+				keySecret(objectStoreNamespaceSecret, "nl-user-999", string(objectv1.Nearline), "nearline"),
+			},
+			accessibleSecrets:   []string{objectv1.AccessKeySecretNamePrefix + "nl-user-999"},
+			storageClass:        objectv1.Standard,
+			expectErr:           true,
+			expectedErrContains: "failed to get access keys from shared namespace: none of the access key secrets (object-storage-key-nl-user-999(storage-class=Nearline)) in namespace \"object-storage-access-keys\" was issued for storage class \"Standard\"",
+		},
+		{
+			name: "should return error for a shared sysstd key on a standard bucket even if the project namespace has a standard key",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "std-sa-123", "standard", "standard"),
+				keySecret(objectStoreNamespaceSecret, "sysstd-user-5d8f7c", "standard", "system"),
+			},
+			accessibleSecrets:   []string{objectv1.AccessKeySecretNamePrefix + "sysstd-user-5d8f7c"},
+			storageClass:        objectv1.Standard,
+			expectErr:           true,
+			expectedErrContains: "failed to get access keys from shared namespace: none of the access key secrets (object-storage-key-sysstd-user-5d8f7c(storage-class=standard)) in namespace \"object-storage-access-keys\" was issued for storage class \"Standard\"",
+		},
+		{
+			name:              "should skip a secret named by RBAC that no longer exists",
+			initialObjects:    []client.Object{objectStoreNamespaceSecret},
+			accessibleSecrets: []string{objectv1.AccessKeySecretNamePrefix + "deleted", objectStoreNamespaceSecret.Name},
+			expectedKeys: &AccessKeys{
+				AccessKeyID: []byte(testAccessKeyID),
+				AccessKey:   []byte(testSecretAccessKey),
+			},
+		},
+		{
+			name: "should return error if several keys of the bucket's storage class match in project namespace",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "std-sa-222", "", "second"),
+				keySecret(projectNamespaceSecret, "std-sa-111", "", "first"),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "failed to get access keys from project namespace: multiple access key secrets (object-storage-key-std-sa-111, object-storage-key-std-sa-222) in namespace \"my-namespace\" can be the key for storage class \"Standard\"",
+		},
+		{
+			name: "should return error if several keys of the bucket's storage class match in shared namespace",
+			initialObjects: []client.Object{
+				keySecret(objectStoreNamespaceSecret, "std-user-222", "", "second"),
+				keySecret(objectStoreNamespaceSecret, "std-user-111", "", "first"),
+			},
+			accessibleSecrets:   []string{objectv1.AccessKeySecretNamePrefix + "std-user-222", objectv1.AccessKeySecretNamePrefix + "std-user-111"},
+			expectErr:           true,
+			expectedErrContains: "multiple access key secrets (object-storage-key-std-user-111, object-storage-key-std-user-222) in namespace \"object-storage-access-keys\" can be the key for storage class \"Standard\"",
+		},
+		{
+			// A principal who may create secrets in the project namespace plants a key next to the real one.
+			name: "should return error and not use a planted project secret labelled with the bucket's storage class",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "std-sa-5d8f7c", "standard", "real"),
+				keySecret(projectNamespaceSecret, "00attacker", "std", "planted"),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "multiple access key secrets (object-storage-key-00attacker(storage-class=std), object-storage-key-std-sa-5d8f7c(storage-class=standard)) in namespace \"my-namespace\" can be the key for storage class \"Standard\"",
+		},
+		{
+			name: "should return error and not use a planted project secret named like a GDC key",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "std-sa-5d8f7c", "standard", "real"),
+				keySecret(projectNamespaceSecret, "std-sa-0000", "", "planted"),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "multiple access key secrets (object-storage-key-std-sa-0000, object-storage-key-std-sa-5d8f7c(storage-class=standard)) in namespace \"my-namespace\" can be the key for storage class \"Standard\"",
+		},
+		{
+			name: "should return error and not use a planted project secret without a storage-class label",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "std-sa-5d8f7c", "standard", "real"),
+				keySecret(projectNamespaceSecret, "00attacker", "", "planted"),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "multiple access key secrets (object-storage-key-00attacker, object-storage-key-std-sa-5d8f7c(storage-class=standard)) in namespace \"my-namespace\" can be the key for storage class \"Standard\"",
+		},
+		{
+			name: "should return error and not use a planted project secret named like a GDC key next to a key of unknown class",
+			initialObjects: []client.Object{
+				projectNamespaceSecret,
+				keySecret(projectNamespaceSecret, "std-sa-x", "", "planted"),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "multiple access key secrets (object-storage-key-global-123, object-storage-key-std-sa-x) in namespace \"my-namespace\" can be the key for storage class \"Standard\"",
+		},
+		{
+			// GDC system service accounts hold a std and a sysstd key that carry the same storage-class label.
+			name: "should pick the std key of a std and sysstd pair with the same storage-class label",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "sysstd-sa-5d8f7c", "standard", "system"),
+				keySecret(projectNamespaceSecret, "std-sa-5d8f7c", "standard", "standard"),
+			},
+			accessibleSecrets: []string{},
+			storageClass:      objectv1.Standard,
+			expectedKeys:      keysWithID(projectNamespaceSecret, "standard"),
+		},
+		{
+			name: "should return error if a single sysstd key is the only match for a standard bucket",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "sysstd-sa-5d8f7c", "standard", "system"),
+			},
+			accessibleSecrets:   []string{},
+			storageClass:        objectv1.Standard,
+			expectErr:           true,
+			expectedErrContains: "failed to get access keys from project namespace: none of the access key secrets (object-storage-key-sysstd-sa-5d8f7c(storage-class=standard)) in namespace \"my-namespace\" was issued for storage class \"Standard\"",
+		},
+		{
+			name: "should return error if a std and sysstd pair matches for a nearline bucket",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "sysstd-sa-5d8f7c", "standard", "system"),
+				keySecret(projectNamespaceSecret, "std-sa-5d8f7c", "standard", "standard"),
+			},
+			accessibleSecrets:   []string{},
+			storageClass:        objectv1.Nearline,
+			expectErr:           true,
+			expectedErrContains: "none of the access key secrets (object-storage-key-std-sa-5d8f7c(storage-class=standard), object-storage-key-sysstd-sa-5d8f7c(storage-class=standard)) in namespace \"my-namespace\" was issued for storage class \"Nearline\"",
+		},
+		{
+			name: "should read the storage class from a GDC secret name even if the label names another class",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "nl-sa-999", "standard", "nearline"),
+				keySecret(projectNamespaceSecret, "std-sa-123", "standard", "standard"),
+			},
+			accessibleSecrets: []string{},
+			storageClass:      objectv1.Standard,
+			expectedKeys:      keysWithID(projectNamespaceSecret, "standard"),
+		},
+		{
+			name:              "should deduplicate repeated secret names from SelfSubjectRulesReview",
+			initialObjects:    []client.Object{objectStoreNamespaceSecret},
+			accessibleSecrets: []string{objectStoreNamespaceSecret.Name, objectStoreNamespaceSecret.Name},
+			expectedKeys: &AccessKeys{
+				AccessKeyID: []byte(testAccessKeyID),
+				AccessKey:   []byte(testSecretAccessKey),
+			},
+			expectErr: false,
+		},
+		{
+			name: "should return error if a single project secret was issued for another storage class",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "std-sa-123", "std", "standard"),
+			},
+			accessibleSecrets:   []string{},
+			storageClass:        objectv1.Nearline,
+			expectErr:           true,
+			expectedErrContains: "failed to get access keys from project namespace: none of the access key secrets (object-storage-key-std-sa-123(storage-class=std)) in namespace \"my-namespace\" was issued for storage class \"Nearline\"",
+		},
+		{
+			name:              "should use a single secret of unknown class for any bucket storage class",
+			initialObjects:    []client.Object{projectNamespaceSecret},
+			accessibleSecrets: []string{},
+			storageClass:      objectv1.Nearline,
+			expectedKeys: &AccessKeys{
+				AccessKeyID: []byte("globalAccessKeyID"),
+				AccessKey:   []byte("globalSecretAccessKey"),
+			},
+		},
+		{
+			name: "should use a single secret of unknown class next to a sysstd key",
+			initialObjects: []client.Object{
+				projectNamespaceSecret,
+				keySecret(projectNamespaceSecret, "sysstd-sa-5d8f7c", "standard", "system"),
+			},
+			accessibleSecrets: []string{},
+			expectedKeys: &AccessKeys{
+				AccessKeyID: []byte("globalAccessKeyID"),
+				AccessKey:   []byte("globalSecretAccessKey"),
+			},
+		},
+		{
+			name: "should pick the key of the bucket's storage class in project namespace",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "nl-sa-999", string(objectv1.Nearline), "nearline"),
+				keySecret(projectNamespaceSecret, "std-sa-123", string(objectv1.Standard), "standard"),
+			},
+			accessibleSecrets: []string{},
+			storageClass:      objectv1.Standard,
+			expectedKeys:      keysWithID(projectNamespaceSecret, "standard"),
+		},
+		{
+			name: "should pick the nearline key for a nearline bucket in shared namespace",
+			initialObjects: []client.Object{
+				keySecret(objectStoreNamespaceSecret, "nl-user-999", string(objectv1.Nearline), "nearline"),
+				keySecret(objectStoreNamespaceSecret, "std-user-456", string(objectv1.Standard), "standard"),
+			},
+			accessibleSecrets: []string{
+				objectv1.AccessKeySecretNamePrefix + "nl-user-999",
+				objectv1.AccessKeySecretNamePrefix + "std-user-456",
+			},
+			storageClass: objectv1.Nearline,
+			expectedKeys: keysWithID(objectStoreNamespaceSecret, "nearline"),
+		},
+		{
+			name: "should read the storage class from the secret name when the label is missing",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "nl-sa-999", "", "nearline"),
+				keySecret(projectNamespaceSecret, "std-sa-123", "", "standard"),
+			},
+			accessibleSecrets: []string{},
+			storageClass:      objectv1.Standard,
+			expectedKeys:      keysWithID(projectNamespaceSecret, "standard"),
+		},
+		{
+			name: "should pick the nearline key of a std and nl pair for a nearline bucket",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "nl-sa-999", "", "nearline"),
+				keySecret(projectNamespaceSecret, "std-sa-123", "", "standard"),
+			},
+			accessibleSecrets: []string{},
+			storageClass:      objectv1.Nearline,
+			expectedKeys:      keysWithID(projectNamespaceSecret, "nearline"),
+		},
+		{
+			name: "should read the storage class from the label when the secret name has no class token",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "aaa", "Nearline", "nearline"),
+				keySecret(projectNamespaceSecret, "bbb", "Standard", "standard"),
+			},
+			accessibleSecrets: []string{},
+			storageClass:      objectv1.Nearline,
+			expectedKeys:      keysWithID(projectNamespaceSecret, "nearline"),
+		},
+		{
+			name: "should prefer the standard key when the storage class is unknown",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "nl-sa-999", "nl", "nearline"),
+				keySecret(projectNamespaceSecret, "std-sa-123", "std", "standard"),
+			},
+			accessibleSecrets: []string{},
+			expectedKeys:      keysWithID(projectNamespaceSecret, "standard"),
+		},
+		{
+			name: "should return error if several keys match and none has the bucket's storage class",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "nl-sa-999", string(objectv1.Nearline), "second"),
+				keySecret(projectNamespaceSecret, "nl-sa-111", string(objectv1.Nearline), "first"),
+			},
+			accessibleSecrets:   []string{},
+			storageClass:        objectv1.Standard,
+			expectErr:           true,
+			expectedErrContains: "none of the access key secrets (object-storage-key-nl-sa-111(storage-class=Nearline), object-storage-key-nl-sa-999(storage-class=Nearline)) in namespace \"my-namespace\" was issued for storage class \"Standard\"",
+		},
+		{
+			name: "should return error if several keys of unknown class match",
+			initialObjects: []client.Object{
+				keySecret(projectNamespaceSecret, "aaa", "", "first"),
+				keySecret(projectNamespaceSecret, "bbb", "", "second"),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "multiple access key secrets (object-storage-key-aaa, object-storage-key-bbb) in namespace \"my-namespace\" can be the key for storage class \"Standard\"",
+		},
+		{
+			name: "should return error if access key id is empty",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Data[accessKeyIDKey] = []byte{}
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "value is empty",
+		},
+		{
+			name: "should return error if secret access key is empty",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Data[accessKeyKey] = []byte{}
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "value is empty",
+		},
+		{
+			name: "should return error if secret has unexpected type",
+			initialObjects: []client.Object{
+				func() *corev1.Secret {
+					s := projectNamespaceSecret.DeepCopy()
+					s.Type = corev1.SecretTypeTLS
+					return s
+				}(),
+			},
+			accessibleSecrets:   []string{},
+			expectErr:           true,
+			expectedErrContains: "unexpected type",
 		},
 	}
 
@@ -461,14 +823,18 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeClient, _ := newFakeClient(tc.accessibleSecrets, tc.initialObjects...)
 
-			keys, err := GetAccessKeyAndKeyID(context.Background(), fakeClient, serviceAccount, "https://dummy.url")
+			keys, err := GetAccessKeyAndKeyID(context.Background(), fakeClient, serviceAccount, "https://dummy.url", tc.storageClass)
 
 			if tc.expectErr {
 				if err == nil {
 					t.Errorf("GetAccessKeyAndKeyID() expected error, but got none")
+					return
 				}
 				if !strings.Contains(err.Error(), tc.expectedErrContains) {
 					t.Errorf("Expected the error message to contain\n \"%s\" \n\nbut got \"%s\"", tc.expectedErrContains, err.Error())
+				}
+				if keys != nil {
+					t.Errorf("GetAccessKeyAndKeyID() returned keys together with an error")
 				}
 			} else {
 				if err != nil {
@@ -477,6 +843,128 @@ func TestGetAccessKeyAndKeyID(t *testing.T) {
 				if diff := cmp.Diff(tc.expectedKeys, keys); diff != "" {
 					t.Errorf("GetAccessKeyAndKeyID() returned diff (-want +got):\n%s", diff)
 				}
+			}
+		})
+	}
+
+	ssrGroupKind := schema.GroupKind{Group: authorizationv1.GroupName, Kind: "SelfSubjectRulesReview"}
+	ssrGroupResource := schema.GroupResource{Group: authorizationv1.GroupName, Resource: "selfsubjectrulesreviews"}
+	for name, ssrErr := range map[string]error{
+		"not found": apierrors.NewNotFound(ssrGroupResource, ""),
+		"no match":  &meta.NoKindMatchError{GroupKind: ssrGroupKind},
+		"forbidden": apierrors.NewForbidden(ssrGroupResource, "", fmt.Errorf("denied")),
+	} {
+		t.Run("should use the project namespace key when SelfSubjectRulesReview is not served or forbidden: "+name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(getRuntimeScheme()).
+				WithObjects(projectNamespaceSecret).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, ok := obj.(*authorizationv1.SelfSubjectRulesReview); ok {
+							return ssrErr
+						}
+						return cl.Create(ctx, obj, opts...)
+					},
+				}).
+				Build()
+
+			keys, err := GetAccessKeyAndKeyID(context.Background(), fakeClient, serviceAccount, "https://dummy.url", "")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := &AccessKeys{
+				AccessKeyID: []byte("globalAccessKeyID"),
+				AccessKey:   []byte("globalSecretAccessKey"),
+			}
+			if diff := cmp.Diff(want, keys); diff != "" {
+				t.Errorf("GetAccessKeyAndKeyID() returned diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("should return error naming both namespaces when SelfSubjectRulesReview is forbidden and the project namespace has no key", func(t *testing.T) {
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(getRuntimeScheme()).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*authorizationv1.SelfSubjectRulesReview); ok {
+						return apierrors.NewForbidden(ssrGroupResource, "", fmt.Errorf("denied"))
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		keys, err := GetAccessKeyAndKeyID(context.Background(), fakeClient, serviceAccount, "https://dummy.url", "")
+		if err == nil {
+			t.Fatal("expected error, but got none")
+		}
+		for _, want := range []string{
+			"namespace \"object-storage-access-keys\" could not be checked",
+			"denied",
+			"no access key secret matches in project namespace \"my-namespace\"",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("expected the error message to contain %q, got %q", want, err.Error())
+			}
+		}
+		if keys != nil {
+			t.Errorf("GetAccessKeyAndKeyID() returned keys together with an error")
+		}
+	})
+
+	t.Run("should return a SelfSubjectRulesReview API error instead of falling through to the project namespace", func(t *testing.T) {
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(getRuntimeScheme()).
+			WithObjects(projectNamespaceSecret).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*authorizationv1.SelfSubjectRulesReview); ok {
+						return apierrors.NewInternalError(fmt.Errorf("apiserver unavailable"))
+					}
+					return cl.Create(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		_, err := GetAccessKeyAndKeyID(context.Background(), fakeClient, serviceAccount, "https://dummy.url", "")
+		if err == nil || !strings.Contains(err.Error(), "apiserver unavailable") {
+			t.Fatalf("expected internal SSR error, got %v", err)
+		}
+	})
+
+	for name, getErr := range map[string]error{
+		"internal error": apierrors.NewInternalError(fmt.Errorf("apiserver unavailable")),
+		"forbidden":      apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, objectStoreNamespaceSecret.Name, fmt.Errorf("denied")),
+	} {
+		t.Run("should return a shared namespace Get error instead of falling through to the project namespace: "+name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(getRuntimeScheme()).
+				WithObjects(projectNamespaceSecret, objectStoreNamespaceSecret).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if ssr, ok := obj.(*authorizationv1.SelfSubjectRulesReview); ok {
+							ssr.Status.ResourceRules = []authorizationv1.ResourceRule{
+								{Verbs: []string{"get"}, APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{objectStoreNamespaceSecret.Name}},
+							}
+						}
+						return cl.Create(ctx, obj, opts...)
+					},
+					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if key.Namespace == ObjectStorageAccessKeyNamespace {
+							return getErr
+						}
+						return cl.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+
+			keys, err := GetAccessKeyAndKeyID(context.Background(), fakeClient, serviceAccount, "https://dummy.url", "")
+			if err == nil || !strings.Contains(err.Error(), "failed to get access keys from shared namespace: failed to get secret object") || !errors.Is(err, getErr) {
+				t.Fatalf("expected shared namespace Get error, got %v", err)
+			}
+			if keys != nil {
+				t.Errorf("GetAccessKeyAndKeyID() returned keys together with an error")
 			}
 		})
 	}
@@ -494,6 +982,8 @@ func TestIsDualZoneBucketFlow(t *testing.T) {
 		expectedIsDualZone bool
 		expectErr          bool
 		expectErrContains  string
+		// expectErrOmits is a part of the orgClusterURL that the error must not print.
+		expectErrOmits string
 	}{
 		{
 			name: "should NOT be dual-zone with nil providerConfig",
@@ -566,6 +1056,190 @@ func TestIsDualZoneBucketFlow(t *testing.T) {
 			expectErr:          true,
 			expectErrContains:  "failed to decode BackupBucketConfig",
 		},
+		{
+			name: "should reject dual-zone URL with global-api only in path",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.example/global-api",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'global-api'",
+		},
+		{
+			name: "should reject dual-zone URL with global-api only in query",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.example/?endpoint=global-api",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'global-api'",
+		},
+		{
+			name: "should reject dual-zone URL with global-api in userinfo",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://global-api@attacker.example",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must be a valid https URL",
+		},
+		{
+			name: "should reject dual-zone URL where global-api is only a label prefix",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://global-api-attacker.example",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'global-api'",
+		},
+		{
+			name: "should reject dual-zone URL where global-api is not the leftmost label",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.global-api.example",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'global-api'",
+		},
+		{
+			name: "should reject dual-zone URL using http scheme",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "http://global-api.org.example",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must be a valid https URL",
+		},
+		{
+			name: "should reject zonal URL with management-kube only in path",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.example/management-kube",
+			},
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'management-kube'",
+		},
+		{
+			name: "should reject zonal URL with management-kube only in query",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://attacker.example/?q=management-kube",
+			},
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'management-kube'",
+		},
+		{
+			name: "should reject zonal URL where management-kube is only a label prefix",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://management-kube-attacker.example",
+			},
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must use 'management-kube'",
+		},
+		{
+			name: "should reject zonal URL using http scheme",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "http://management-kube.apiserver.org.example",
+			},
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "must be a valid https URL",
+		},
+		{
+			name: "should accept dual-zone URL with explicit port",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://global-api.org.example:443",
+			},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: true,
+			expectErr:          false,
+		},
+		{
+			name: "should accept zonal URL with explicit port",
+			gdchConfig: &gdcclient.OrgClusterConfig{
+				OrgClusterURL: "https://management-kube.apiserver.org.example:6443",
+			},
+			expectedIsDualZone: false,
+			expectErr:          false,
+		},
+		{
+			name:       "should accept zonal host and port without scheme",
+			gdchConfig: &gdcclient.OrgClusterConfig{OrgClusterURL: "management-kube.apiserver.org.example:443"},
+		},
+		{
+			name:       "should accept zonal host without scheme",
+			gdchConfig: &gdcclient.OrgClusterConfig{OrgClusterURL: "management-kube.apiserver.org.example"},
+		},
+		{
+			name:       "should accept dual-zone host and port without scheme",
+			gdchConfig: &gdcclient.OrgClusterConfig{OrgClusterURL: "global-api.org.example:443"},
+			providerConfig: newProviderConfig(t, &apisgdc.BackupBucketConfig{
+				DualZoneBucketLocation: "syncz1z2",
+			}),
+			expectedIsDualZone: true,
+		},
+		{
+			name:              "should reject host without scheme that is not management-kube",
+			gdchConfig:        &gdcclient.OrgClusterConfig{OrgClusterURL: "api.org.example:443"},
+			expectErr:         true,
+			expectErrContains: "must use 'management-kube'",
+		},
+		{
+			name:              "should reject userinfo without printing it",
+			gdchConfig:        &gdcclient.OrgClusterConfig{OrgClusterURL: "https://admin:s3cr3t@management-kube.apiserver.org.example"},
+			expectErr:         true,
+			expectErrContains: "orgClusterURL=https://management-kube.apiserver.org.example must be a valid https URL",
+			expectErrOmits:    "admin",
+		},
+		{
+			name:              "should reject userinfo without scheme without printing it",
+			gdchConfig:        &gdcclient.OrgClusterConfig{OrgClusterURL: "admin:s3cr3t@management-kube.apiserver.org.example"},
+			expectErr:         true,
+			expectErrContains: "must be a valid https URL",
+			expectErrOmits:    "admin",
+		},
+		{
+			name:              "should not print an unparsable URL",
+			gdchConfig:        &gdcclient.OrgClusterConfig{OrgClusterURL: "https://admin:s3cr3t@management-kube.apiserver.org.example:port"},
+			expectErr:         true,
+			expectErrContains: "must be a valid https URL",
+			expectErrOmits:    "admin",
+		},
+		{
+			name:              "should not print credentials of a wrong host",
+			gdchConfig:        &gdcclient.OrgClusterConfig{OrgClusterURL: "//admin:s3cr3t@api.org.example"},
+			expectErr:         true,
+			expectErrContains: "must use 'management-kube'",
+			expectErrOmits:    "admin",
+		},
+		{
+			name:               "should reject nil gdchConfig",
+			gdchConfig:         nil,
+			expectedIsDualZone: false,
+			expectErr:          true,
+			expectErrContains:  "gdch-config is nil",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -578,6 +1252,9 @@ func TestIsDualZoneBucketFlow(t *testing.T) {
 				}
 				if !strings.Contains(err.Error(), tc.expectErrContains) {
 					t.Errorf("IsDualZoneBucketFlow() got error = %q, want error containing %q", err.Error(), tc.expectErrContains)
+				}
+				if tc.expectErrOmits != "" && strings.Contains(err.Error(), tc.expectErrOmits) {
+					t.Errorf("IsDualZoneBucketFlow() got error = %q, want error without %q", err.Error(), tc.expectErrOmits)
 				}
 			} else {
 				if err != nil {

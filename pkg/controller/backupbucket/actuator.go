@@ -46,6 +46,7 @@ import (
 
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/auth"
 	gdcclient "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/client"
+	gdcconstants "github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/constants"
 	"github.com/gardener/gardener-extension-provider-gdc/gdc/pkg/s3"
 	"github.com/gardener/gardener-extension-provider-gdc/pkg/admission/validator"
 	apisgdc "github.com/gardener/gardener-extension-provider-gdc/pkg/apis/gdc"
@@ -164,7 +165,7 @@ func (a *actuator) reconcileZonalBucket(ctx context.Context, backupBucket *exten
 		return fmt.Errorf("RetryableError: failed to update BackupBucket annotations: %w", err)
 	}
 
-	return a.updateBackupBucketStatus(ctx, backupBucket, bucket.Status.Endpoint, bucket.Status.Region, bucketClient)
+	return a.updateBackupBucketStatus(ctx, backupBucket, bucket.Status.Endpoint, bucket.Status.Region, bucket.Spec.StorageClass, bucketClient)
 }
 
 func (a *actuator) reconcileDualZoneBucket(ctx context.Context, backupBucket *extensionsv1alpha1.BackupBucket, bucketClient *backupBucketClientConfig) error {
@@ -185,7 +186,7 @@ func (a *actuator) reconcileDualZoneBucket(ctx context.Context, backupBucket *ex
 		return fmt.Errorf("RetryableError: failed to update BackupBucket annotations: %w", err)
 	}
 
-	return a.updateBackupBucketStatus(ctx, backupBucket, bucket.Status.GlobalEndpoint, bucket.Status.Region, bucketClient)
+	return a.updateBackupBucketStatus(ctx, backupBucket, bucket.Status.GlobalEndpoint, bucket.Status.Region, bucket.Spec.StorageClass, bucketClient)
 }
 
 func (a *actuator) Delete(ctx context.Context, _ logr.Logger, backupBucket *extensionsv1alpha1.BackupBucket) error {
@@ -273,6 +274,7 @@ func (a *actuator) sweepExpiredDeleteMarkersBeforeBucketDelete(ctx context.Conte
 	}
 
 	var endpoint, region, fqn string
+	var storageClass objectv1.ObjectStorageClass
 	var lockingPolicy *objectv1.LockingPolicy
 	var lifecyclePolicy *objectv1.LifecyclePolicy
 	switch b := fetched.(type) {
@@ -280,6 +282,7 @@ func (a *actuator) sweepExpiredDeleteMarkersBeforeBucketDelete(ctx context.Conte
 		endpoint = b.Status.Endpoint
 		region = b.Status.Region
 		fqn = b.Status.FullyQualifiedName
+		storageClass = b.Spec.StorageClass
 		if b.Spec.BucketPolicy != nil {
 			lockingPolicy = b.Spec.BucketPolicy.LockingPolicy
 			lifecyclePolicy = b.Spec.BucketPolicy.LifecyclePolicy
@@ -288,6 +291,7 @@ func (a *actuator) sweepExpiredDeleteMarkersBeforeBucketDelete(ctx context.Conte
 		endpoint = b.Status.GlobalEndpoint
 		region = b.Status.Region
 		fqn = b.Status.FullyQualifiedName
+		storageClass = b.Spec.StorageClass
 		if b.Spec.BucketPolicy != nil {
 			lockingPolicy = b.Spec.BucketPolicy.LockingPolicy
 			lifecyclePolicy = b.Spec.BucketPolicy.LifecyclePolicy
@@ -299,7 +303,7 @@ func (a *actuator) sweepExpiredDeleteMarkersBeforeBucketDelete(ctx context.Conte
 	if !storage.NeedsExpiredDeleteMarkerSweep(lockingPolicy, lifecyclePolicy) || endpoint == "" || region == "" || fqn == "" {
 		return nil
 	}
-	accessKeys, err := storage.GetAccessKeyAndKeyID(ctx, bucketClient.orgClient, bucketClient.serviceAccount, bucketClient.gdchConfig.OrgClusterURL)
+	accessKeys, err := storage.GetAccessKeyAndKeyID(ctx, bucketClient.orgClient, bucketClient.serviceAccount, bucketClient.gdchConfig.OrgClusterURL, storageClass)
 	if apierrors.IsUnauthorized(err) {
 		return fmt.Errorf("failed to retrieve access keys before the expired delete marker sweep of bucket %q: %w", bucketObject.GetName(), err)
 	}
@@ -443,8 +447,8 @@ func (a *actuator) updateBackupBucketAnnotations(ctx context.Context, backupBuck
 	return nil
 }
 
-func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *extensionsv1alpha1.BackupBucket, bucketEndpoint string, bucketRegion string, bucketClient *backupBucketClientConfig) error {
-	accessKeys, err := storage.GetAccessKeyAndKeyID(ctx, bucketClient.orgClient, bucketClient.serviceAccount, bucketClient.gdchConfig.OrgClusterURL)
+func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *extensionsv1alpha1.BackupBucket, bucketEndpoint string, bucketRegion string, storageClass objectv1.ObjectStorageClass, bucketClient *backupBucketClientConfig) error {
+	accessKeys, err := storage.GetAccessKeyAndKeyID(ctx, bucketClient.orgClient, bucketClient.serviceAccount, bucketClient.gdchConfig.OrgClusterURL, storageClass)
 	if err != nil {
 		return fmt.Errorf("failed to get bucket access keys: %w", err)
 	}
@@ -506,8 +510,6 @@ func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *e
 		"requestChecksumCalculation": requestChecksumCalculation,
 		"responseChecksumValidation": responseChecksumValidation,
 		"trustedCaCert":              trustedCaCert,
-		"gdch-config":                gdchConfigJSONData,
-		"serviceaccount.json":        serviceAccountJSONData,
 	}
 
 	backupSecretJSONData, err := json.Marshal(backupSecretJSON)
@@ -516,23 +518,25 @@ func (a *actuator) updateBackupBucketStatus(ctx context.Context, backupBucket *e
 	}
 
 	// For backward compatibility: package the credentials in two formats.
-	// - `aaa_backup_secret.json`: used by newer backup-restore versions (v0.29.0+).
+	// - `backup_secret.json`: used by newer backup-restore versions (v0.29.0+).
 	// - Flat key-value pairs: retained for compatibility with older versions (e.g., v0.28.0).
-	// This ensures support across clusters running different backup-restore versions.
+	// Organization API credentials (gdch-config and serviceaccount.json) are kept only at the
+	// top level of this seed-side generated secret for BackupEntry deletion, and are stripped by
+	// BackupEntry.GetETCDSecretData before copying into shoot namespaces.
 	// TODO(hkibona) Remove Flat key-value pairs format once it is not longer needed
 	backupSecretData := map[string][]byte{
-		"backup_secret.json":         backupSecretJSONData,
-		"accessKeyID":                accessKeyID,
-		"secretAccessKey":            secretAccessKey,
-		"endpoint":                   []byte(bucketEndpoint),
-		"region":                     []byte(bucketRegion),
-		"requestChecksumCalculation": []byte(requestChecksumCalculation),
-		"responseChecksumValidation": []byte(responseChecksumValidation),
-		"trustedCaCert":              []byte(trustedCaCert),
-		"insecureSkipVerify":         []byte("false"),
-		"s3ForcePathStyle":           []byte("true"),
-		"gdch-config":                gdchConfigJSONData,
-		"serviceaccount.json":        serviceAccountJSONData,
+		gdc.BackupSecretJSONField:            backupSecretJSONData,
+		"accessKeyID":                        accessKeyID,
+		"secretAccessKey":                    secretAccessKey,
+		"endpoint":                           []byte(bucketEndpoint),
+		"region":                             []byte(bucketRegion),
+		"requestChecksumCalculation":         []byte(requestChecksumCalculation),
+		"responseChecksumValidation":         []byte(responseChecksumValidation),
+		"trustedCaCert":                      []byte(trustedCaCert),
+		"insecureSkipVerify":                 []byte("false"),
+		"s3ForcePathStyle":                   []byte("true"),
+		gdcconstants.GDCHConfigJSONField:     gdchConfigJSONData,
+		gdcconstants.ServiceAccountJSONField: serviceAccountJSONData,
 	}
 
 	if _, err := controllerutil.CreateOrUpdate(ctx, a.client, backupSecret, func() error {
