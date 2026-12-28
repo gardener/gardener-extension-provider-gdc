@@ -192,8 +192,8 @@ github.com/gardener/gardener v1.156.1 h1:b19F2kAhYKn+qUcTRAFgNBwGZ/2SsJo5q/mjwZ7
 github.com/gardener/gardener v1.156.1/go.mod h1:Rbc7jLfTyoLtApP9F1kkuxSv49ezdyjVlUjU3z+adsk=
 github.com/gardener/gardener/pkg/apis v1.156.1 h1:XqI1pAXYXn9Lr4wVScaru5RDbUMzi2bGW9Tf7p4XnaM=
 github.com/gardener/gardener/pkg/apis v1.156.1/go.mod h1:oVtq1bu8PZQD0YPTgomv+RYqLBlRC/29JseUOM42cw4=
-github.com/gardener/machine-controller-manager v0.63.1 h1:OUlDDARMAqwIH2zyEvMmGTFqc/VgFc0bH1LskhLoGk8=
-github.com/gardener/machine-controller-manager v0.63.1/go.mod h1:MU2Cyrwvh+jYYvRUGxUMx8LNmFUvGog01YHlpsCiRrM=
+github.com/gardener/machine-controller-manager v0.64.0 h1:Ly+KhVof6fW2wPMrPViQmUX3uKht/G3wPztOKRhIMnU=
+github.com/gardener/machine-controller-manager v0.64.0/go.mod h1:z54SdnuULKGaxf5XJhKgq9mjwQKIXYxwjgMVJzq2lY4=
 github.com/gardener/pvc-autoscaler v0.3.3 h1:lmTseqHOZnvyb3O0plv5Yv9idhgJG473Ba4IwvWxhqI=
 github.com/gardener/pvc-autoscaler v0.3.3/go.mod h1:GVA7q8qiMi2UD/vcCBVbHEUijZvxVqZ1SGqiwKGHTE4=
 github.com/gkampitakis/ciinfo v0.3.2 h1:JcuOPk8ZU7nZQjdUhctuhQofk7BGHuIy0c9Ez8BNhXs=
