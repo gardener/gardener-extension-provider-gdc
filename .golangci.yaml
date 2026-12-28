@@ -36,7 +36,7 @@ linters:
         text: 'ST1006:' # receiver name should be a reflection of its identity; don't use generic names such as "this" or "self"
       - linters:
           - staticcheck
-        text: 'SA1019: version.Classification is deprecated'
+        text: 'SA1019: .*\.(Classification|ExpirationDate|CloudProfileName) is deprecated'
       - linters:
           - staticcheck
         text: 'SA1019: .*aws-sdk-go.* is deprecated'
