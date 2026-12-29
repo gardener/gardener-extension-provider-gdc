@@ -15,7 +15,7 @@
 images:
   - name: cloud-controller-manager
     repository: europe-docker.pkg.dev/gardener-project/releases/gardener/gardener-gdc-ci/cloud-controller-manager-gdch
-    tag: v0.5.7@sha256:9d3e66c0609c343f8584e1f2ad7a9a38441d0142711e16b805c07c39ec1c12d8
+    tag: v0.5.8@sha256:69c0755e32a320642ccf16899b77a0f17b13574d7686f5ba65e934b13af03d66
     sourceRepository: github.com/GoogleCloudPlatform/cloud-provider-gdc
     labels:
       - name: gardener.cloud/cve-categorisation
@@ -29,7 +29,7 @@ images:
         signing: false
   - name: machine-controller-manager-provider-gdch
     repository: europe-docker.pkg.dev/gardener-project/releases/gardener/gardener-gdc-ci/machine-controller-manager-provider-gdch
-    tag: v0.5.9@sha256:fe61de4db9b5db722e93e8cc186c56242892f527ff139b87b023a9ef9f115c70
+    tag: v0.5.11@sha256:29a501c69b183818da424d10438469198275e6b7fd579f8ae8c767e67035d713
     sourceRepository: github.com/gardener/machine-controller-manager-provider-gdc
     labels:
       - name: gardener.cloud/cve-categorisation
@@ -48,7 +48,7 @@ images:
   # (for example, tag: "v1.2.3@sha256:<digest>" or tag: "sha256:<digest>").
   - name: csi-driver
     repository: harbor.org.internal/library/kvcsi/kvcsi-driver-gdch
-    tag: v0.0.0-gke.48@sha256:6d660cc9767be9614ea110c9f5835ec99511e6e26b18dc9af51c27de5bfe829d
+    tag: v0.0.0-gke.48@sha256:bcccb8917271a48edfb9b55957b6562543594ce1908ca2248c98ae357a41610b
   - name: csi-provisioner
     repository: harbor.org.internal/library/kvcsi/csi-provisioner
     tag: v6.0.1-gdcag.14@sha256:1289911cb3b6ce7d2ba26397a972b2e8d008233a115f66957365cfd4731fea5d
